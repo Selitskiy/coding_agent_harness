@@ -1,0 +1,19 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug agent harness",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "agent_harness",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "--config",
+        "configs/experiments.json",
+        "--cwd",
+        "/home/sselitski/CodeExp"
+      ],
+      "console": "integratedTerminal"
+    }
+  ]
+}

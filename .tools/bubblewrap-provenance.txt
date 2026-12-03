@@ -1,0 +1,9 @@
+Local runtime dependency: Bubblewrap
+Ubuntu package: bubblewrap 0.6.1-1ubuntu0.3 amd64 (Ubuntu 22.04 updates)
+Source: https://security.ubuntu.com/ubuntu/pool/main/b/bubblewrap/bubblewrap_0.6.1-1ubuntu0.3_amd64.deb
+Package details: https://packages.ubuntu.com/jammy-updates/bubblewrap
+Extracted usr/bin/bwrap here without changing the system installation.
+Copyright and license: bubblewrap-copyright
+
+The harness prefers a system bwrap on PATH, then this local executable.
+Other machines can install the distribution's bubblewrap package instead.

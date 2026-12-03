@@ -1,0 +1,106 @@
+{
+  "defaults": {
+    "cwd": "~/CodeExp",
+    "results_dir": "./results",
+    "timeout_seconds": 1800,
+    "unsupported_policy": "warn"
+  },
+  "agents": {
+    "claude-brain": {
+      "kind": "claude",
+      "command": "claude-brain",
+      "default_model": "GLM-5.3-Flash",
+      "debug": true,
+      "args": [
+        "--allowedTools",
+        "Bash",
+        "--permission-mode",
+        "acceptEdits"
+      ],
+      "claude_settings": {
+        "ultracode": true
+      },
+      "inference": {
+        "reasoning_effort": "max",
+        "context_window": 128000,
+        "max_output_tokens": 8192
+      }
+    },
+    "codex": {
+      "kind": "codex",
+      "command": "codex",
+      "default_model": "gpt-6",
+      "ephemeral": false,
+      "args": [
+        "--sandbox",
+        "read-only"
+      ],
+      "inference": {
+        "reasoning_effort": "high",
+        "context_window": 128000,
+        "auto_compact_tokens": 96000,
+        "text_verbosity": "low"
+      }
+    },
+    "opencode-default": {
+      "kind": "opencode",
+      "command": "opencode",
+      "opencode_agent": "opencode-default",
+      "default_model": "brain/gemma-4-26b",
+      "requires_env": [
+        "BRAIN_API_KEY"
+      ],
+      "inference": {
+        "reasoning_effort": "high",
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "context_window": 32768,
+        "max_output_tokens": 8192,
+        "compaction_reserved": 12288
+      }
+    },
+    "third-party": {
+      "kind": "generic",
+      "command": [
+        "custom-llm-agent",
+        "run",
+        "--batch"
+      ],
+      "prompt_transport": "stdin",
+      "format": "text",
+      "parameter_flags": {
+        "model": "--model",
+        "reasoning_effort": "--reasoning",
+        "temperature": "--temperature",
+        "top_p": "--top-p"
+      }
+    }
+  },
+  "experiments": [
+    {
+      "name": "fastcalo-claude",
+      "agent": "claude-brain",
+      "prompt_file": "./examples/prompts/FastCaloSym_OpenMP_prompt.txt"
+    },
+    {
+      "name": "fastcalo-codex",
+      "agent": "codex",
+      "prompt_file": "./examples/prompts/FastCaloSym_OpenMP_prompt.txt"
+    },
+    {
+      "name": "fastcalo-gemma",
+      "agent": "opencode-default",
+      "prompt_file": "./examples/prompts/FastCaloSym_OpenMP_prompt.txt"
+    },
+    {
+      "name": "custom-smoke",
+      "agent": "third-party",
+      "prompt_file": "./examples/prompts/smoke.txt",
+      "inference": {
+        "reasoning_effort": "high",
+        "temperature": 0.5,
+        "top_p": 0.9
+      }
+    }
+  ]
+}

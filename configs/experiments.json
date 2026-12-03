@@ -1,0 +1,121 @@
+{
+  "defaults": {
+    "cwd": "~/CodeExp",
+    "results_dir": "./results",
+    "allow_web_search": false,
+    "allow_mcp_servers": true,
+    "blocked_paths": [],
+    "timeout_seconds": 28800,
+    "unsupported_policy": "warn"
+  },
+  "agents": {
+    "claude": {
+      "kind": "claude",
+      "command": "claude",
+      "default_model": "GLM-5.3-Flash",
+      "requires_env": [
+        "BRAIN_API_KEY"
+      ],
+      "debug": true,
+      "args": [
+        "--settings",
+        "$HOME/.claude/settings.brain.json",
+        "--allowedTools",
+        "Bash",
+        "--permission-mode",
+        "acceptEdits"
+      ],
+      "claude_settings": {
+        "ultracode": true
+      },
+      "inference": {
+        "reasoning_effort": "max",
+        "context_window": 516000,
+        "auto_compact_tokens": 400000,
+        "max_output_tokens": 65539
+      }
+    },
+    "codex": {
+      "kind": "codex",
+      "command": "codex",
+      "default_model": "GLM-5.3-Flash",
+      "ephemeral": false,
+      "args": [
+        "--sandbox",
+        "workspace-write",
+        "--skip-git-repo-check"
+      ],
+      "codex_config": {
+        "model_provider": "brain",
+        "approval_policy": "never"
+      },
+      "inference": {
+        "reasoning_effort": "max",
+        "context_window": 516000,
+        "auto_compact_tokens": 400000,
+        "text_verbosity": "low"
+      }
+    },
+    "opencode-default": {
+      "kind": "opencode",
+      "command": "opencode",
+      "opencode_agent": "opencode-default",
+      "opencode_config": {
+        "websearch": false,
+        "permissions": [
+          {"action": "websearch", "resource": "*", "effect": "deny"}
+        ]
+      },
+      "opencode_background_wait_timeout_seconds": 3600,
+      "default_model": "brain/GLM-5.3-Flash",
+      "requires_env": [
+        "BRAIN_API_KEY"
+      ],
+      "inference": {
+        "reasoning_effort": "max",
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "context_window": 516000,
+        "max_output_tokens": 65539,
+        "compaction_reserved": 400000
+      }
+    },
+    "third-party": {
+      "kind": "generic",
+      "command": [
+        "custom-llm-agent",
+        "run",
+        "--batch"
+      ],
+      "prompt_transport": "stdin",
+      "format": "text",
+      "parameter_flags": {
+        "model": "--model",
+        "reasoning_effort": "--reasoning",
+        "temperature": "--temperature",
+        "top_p": "--top-p"
+      }
+    }
+  },
+  "experiments": [
+    {
+      "name": "fastcalo-claude",
+      "agent": "claude",
+      "model": "ripple-65b-preview-nvfp4",
+      "initial_project_tarball": "~/FCS-GPU-Cuda.tar",
+      "sandbox_dir": "~/CodeExp",
+      "metrics_subdirectories": {
+        "FastCaloSimAnalyzer": "FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src"
+      },
+      "metrics_loc_exclude": [],
+      "prompt_file": "./configs/prompts/FastCaloSym_OpenMP_prompt.txt",
+      "continue_prompt_file": "./configs/prompts/FastCaloSym_OpenMP_continue_prompt.txt",
+      "successful_marker": "All Tests Complete",
+      "validation": {
+        "command": ["/bin/bash", "./validation/fastcalo.sh"],
+        "timeout_seconds": 1800
+      },
+      "max_continue_loops": 10
+    }
+  ]
+}

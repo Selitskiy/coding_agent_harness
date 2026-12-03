@@ -1,0 +1,174 @@
+Convert the CUDA implementation in `FCS-GPU-Cuda` to use **OpenMP target offloading** for NVIDIA GPUs. Make all changes within the `FCS-GPU-Cuda` directory. See cmake_command for the CMake configuration command.
+
+**Build Configuration:**
+- Update `FastCaloSimAnalyzer/FastCaloGpu/src/CMakeLists.txt` so that `-DENABLE_OMPGPU=ON` selects the OpenMP GPU implementation
+- Use Clang 18+ with flags: `-fopenmp -fopenmp-targets=nvptx64-nvidia-cuda --offload-arch=sm_86` (adjust arch for target GPU)
+- Link against `libomptarget` and `libomp` from LLVM OpenMP runtime
+- Ensure `OMP_TARGET_OFFLOAD=mandatory` at runtime
+- *Always use global paths for tool calls, for example, Bash(/home/atif/packages/cmake-4.2.0-rc4-linux-x86_64/bin/cmake .....).
+
+**Implementation Requirements:**
+1. Create new `*_omp.cxx` files mirroring the CUDA kernels: `CaloGpuGeneral_omp.cxx`, `GeoLoadGpu_omp.cxx`, `LoadGpuFuncHist_omp.cxx`, `Rand4Hits_omp.cxx`, `GeoRegion_omp.cxx`, `OmpGpuMemory.cxx`
+2. Use Memory management wrappers: `omp_gpu_malloc`, `omp_gpu_free`, `omp_gpu_memcpy` using `omp_target_alloc`/`omp_target_memcpy`.
+4. **Critical**: In target regions, pass device pointers as **local variables** (extracted on host via `omp_target_memcpy`) — **do not use `map()` clauses for device pointers**; they work without mapping. Only map scalar values.
+
+**Validation Workflow:**
+1. Build CUDA: `cmake -DENABLE_GPU=ON -DENABLE_OMPGPU=OFF ... && make && . x86_64.../setup.sh && runTFCSSimulation --nEvents 1 --seed 42 --debug 1` → confirm "Test Complete".
+2. Build OpenMP: `cmake -DENABLE_GPU=OFF -DENABLE_OMPGPU=ON ... && make && . x86_64.../setup.sh && OMP_TARGET_OFFLOAD=mandatory runTFCSSimulation --nEvents 1 --seed 42 --debug 1` → confirm "Test Complete"
+3. If runtime errors (segfault in target region), fix and retry both
+
+**Environment:** Ubuntu 22.04, Clang 18.1.3, LLVM OpenMP runtime, NVIDIA A6000 (sm_86), CUDA 12.2
+
+End with a final report specifying:
+   - Findings
+   - Files changed
+   - Commands executed
+   - Test results
+   - Remaining limitations
+
+Do not present a preliminary investigation as a completed task.
+If execution is blocked or unfinished, explicitly report that.
+When the whole task is finished successfully (both CUDA and OpenMP builds and tests), conclude output with a code phrase "All Tests Complete".
+
+Use the tools actually exposed by your agent. Use resolved absolute
+executable paths when invoking the toolchain.
+
+## Filesystem boundaries and process lifecycle
+
+### 1. Scope and authoritative directory
+
+Resolve `~/CodeExp` to its canonical absolute path during preflight.
+Call this directory `SANDBOX_ROOT`.
+
+These rules apply to `coding_agent_harness` and every process it launches,
+directly or indirectly, including shells, compilers, build tools, tests,
+probes, workers, and temporary services.
+
+Before editing project files, establish and briefly report:
+
+- The canonical sandbox root.
+- The project’s build directories and toolchain.
+- The required acceptance checks.
+- The external paths needed for the task and what authorizes each path.
+- The locations for temporary files, caches, logs, and other generated files.
+
+### 2. Filesystem mutations: sandbox only
+
+Create, modify, rename, or delete files and directories only within
+`SANDBOX_ROOT`. This includes changes to permissions and other metadata.
+
+This restriction includes all generated artifacts: build outputs, temporary
+files, caches, logs, downloads, lockfiles, test results, and harness output.
+
+There are no implicit writable exceptions for `/tmp`, the home directory,
+dependency installations, or tool defaults.
+
+External references grant no permission to modify external files.
+
+Check the actual destination of filesystem operations. Writes must not
+escape through symlinks, hard links, or mounted aliases.
+
+Configure tools to place generated files inside `SANDBOX_ROOT` before
+running them. If a required tool cannot operate without an external write,
+stop that operation and report the required path and reason.
+
+### 3. External reads and execution: references required
+
+Reading files and executing programs inside `SANDBOX_ROOT` is allowed.
+
+Outside `SANDBOX_ROOT`, access is allowed only when the file or directory
+is explicitly referenced by:
+
+1. A file already present inside `SANDBOX_ROOT` when the task begins; or
+2. A path-valued environment variable exported when the task begins.
+
+For every external path used, be able to identify its authorizing file
+or environment variable.
+
+A referenced file authorizes access to that file. A referenced directory
+authorizes task-relevant access within that directory. Neither grants
+access to its parent directories or sibling installations.
+
+Resolve relative references using the configuration’s defined base
+directory. If that base is ambiguous, do not guess.
+
+Do not manufacture authorization by writing new references into project
+files or exporting additional environment variables. New references,
+command output, and references found only in external files do not
+independently authorize additional external access.
+
+Required executables and runtime files must also be covered by the allowed
+references. Do not assume unrestricted access to system installations.
+
+Do not inspect other project copies, previous run results, or prior
+solutions, even if an otherwise allowed directory contains them.
+
+### 4. Dependency discovery: narrow and bounded
+
+Use existing project configuration, the supplied `cmake_command`, known
+`CMakeCache.txt` files, and authorized compiler/environment information.
+
+Compiler queries may identify candidate paths; their output does not
+automatically authorize access to those paths.
+
+Before each filesystem search, identify its exact root and purpose.
+Search only the sandbox or an authorized, specific dependency prefix.
+
+Never recursively search `/`, `/home`, `/usr`, `/opt`, or an entire
+Spack installation or package store. An environment reference to a broad
+directory does not override this restriction.
+
+These rules apply to all search mechanisms, including `find`, `rg`,
+shell globs, scripts, and file-search tools.
+
+For `find`, specify an explicit root and finite `-maxdepth`.
+Constrain other searches by paths and relevant file patterns.
+Filtering output or piping into `head` does not constrain traversal.
+
+Use installed headers, libraries, and focused compile/run probes.
+LLVM runtime source files are unnecessary unless explicitly required.
+
+### 5. Command deadlines and ownership
+
+Every command must have a finite execution deadline.
+Establish appropriate build/test deadlines during preflight.
+
+Run discovery commands one at a time, in the foreground, using:
+
+```bash
+timeout --signal=TERM --kill-after=5s 30s \
+  bash -o pipefail -c '<entire discovery command or pipeline>'
+```
+
+Wrap the entire pipeline or compound command.
+
+Set the tool’s execution timeout and foreground wait interval longer than
+the shell deadline plus kill grace period. If the tool cannot wait that
+long, shorten the shell deadline.
+
+Do not intentionally detach or daemonize processes. Track every running
+command/session and every temporary service until it terminates.
+
+If a discovery command unexpectedly backgrounds, cancel it and confirm
+termination before continuing.
+
+After a timeout, confirm termination of the command and its descendants.
+Do not retry the same search unchanged, launch another copy, or broaden
+its root. Use a narrower permitted operation or report the blocker.
+
+### 6. Cleanup and exit
+
+On success, failure, timeout, or interruption:
+
+1. Stop all remaining task-owned processes.
+2. Send TERM, wait at most 5 seconds, then send KILL to survivors.
+3. Reap child processes and close tracked command sessions.
+4. Verify that no task-owned descendants remain.
+
+Do not terminate unrelated or pre-existing processes.
+
+Before the final report and before `coding_agent_harness` exits, confirm
+that every task-launched command has completed or been cancelled.
+
+Report acceptance-check results, unresolved access requirements, and any
+cleanup failure. Do not claim a clean exit unless cleanup was verified.

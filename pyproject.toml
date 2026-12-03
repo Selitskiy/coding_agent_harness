@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coding-agent-harness"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "Run Claude Code, Codex, OpenCode and arbitrary CLIs from declarative JSON experiments"
+dependencies = []
+
+[project.scripts]
+agent-harness = "agent_harness.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_harness*"]

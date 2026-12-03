@@ -1,0 +1,1123 @@
+"""Plan and execute one configured experiment; write durable local traces."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+from time import sleep as _retry_sleep
+
+from .adapters import Plan, build_plan
+from .change_reports import FILES_CHANGED_FILENAME, split_workspace_changes, write_workspace_changes
+from .claude_usage import detect_version as detect_claude_version, usage_settings as claude_usage_settings
+from .completion import agent_reported_error, completion_marker_found
+from .config import (argv_parts, deep_merge, project_paths, resolve_agent, resolve_args,
+                     resolve_metric_loc_exclusions, resolve_metric_subdirectories, resolve_path)
+from .metrics import METRIC_KEYS, TOKEN_KEYS, _claude_model_usage, aggregate_metrics, collect_metrics
+from .filesystem import blocked_paths, restrict_agent
+from .launch import build_environment, describe_launch, redact_configuration
+from .opencode_wait import (BACKGROUND_WAIT_TIMEOUT_KEY, OpenCodeBackgroundWaitTimeout,
+                            background_wait_timeout, wait_for_opencode)
+from .opencode_usage import OUTPUT_REASONING_KEY, detect_version, usage_settings
+from .opencode_sessions import settings as opencode_session_settings, snapshot as snapshot_opencode
+from .project_setup import inspect_project_tarball, prepare_project
+from .processes import process_metadata, process_state_directory, track_process
+from .reporting import configuration_summary
+from .search_policy import (check_opencode_version, guard_codex_mcp,
+                            resolve_allow_mcp_servers, resolve_allow_web_search, restrict_tools)
+from .transcripts import _write_private, checkpoint_transcripts, preserve_transcript
+from .validation import (ValidationSpec, describe_validation, resolve_validation, run_validation,
+                         validation_protected_paths)
+from .workspace_metrics import WorkspaceSnapshot, unavailable_workspace_changes
+
+
+class TaskInterrupted(KeyboardInterrupt):
+    """An interrupted invocation with its durable final task result."""
+
+    def __init__(self, result: dict):
+        super().__init__()
+        self.result = result
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def derive(config: dict, exp: dict, base: Path, *, check_required_env: bool = True,
+           allow_missing_cwd: bool = False) -> tuple[dict, dict, Path, Path, int, str, dict]:
+    defaults = config.get("defaults") or {}
+    agent = resolve_agent(config, exp)
+    if "_resume_session_id" in exp:
+        agent["_resume_session_id"] = exp["_resume_session_id"]
+    if "args" in agent:
+        agent["args"] = resolve_args(agent["args"], Path(__file__).resolve().parent.parent)
+    archive, sandbox = project_paths(exp, base)
+    cwd = resolve_path(exp.get("cwd", str(sandbox) if sandbox is not None else
+                               agent.get("cwd", defaults.get("cwd", "."))), base)
+    if archive is not None and not cwd.is_relative_to(sandbox):
+        raise ValueError("cwd must be inside sandbox_dir for an initial_project_tarball experiment")
+    resolve_metric_subdirectories(exp, sandbox if sandbox is not None else cwd)
+    resolve_metric_loc_exclusions(exp)
+    prompt = resolve_path(exp["prompt_file"], Path(__file__).resolve().parent.parent)
+    future_cwd = (allow_missing_cwd and sandbox is not None and cwd.is_relative_to(sandbox)
+                  and not cwd.exists())
+    if not cwd.is_dir() and not future_cwd:
+        raise FileNotFoundError(f"Working directory does not exist: {cwd}")
+    if not prompt.is_file():
+        raise FileNotFoundError(f"Prompt file does not exist: {prompt}")
+    inference = deep_merge(defaults.get("inference") or {}, agent.get("inference") or {})
+    inference = deep_merge(inference, exp.get("inference") or {})
+    timeout = int(exp.get("timeout_seconds", agent.get("timeout_seconds", defaults.get("timeout_seconds", 900))))
+    if timeout < 1:
+        raise ValueError("timeout_seconds must be positive")
+    policy = exp.get("unsupported_policy", agent.get("unsupported_policy", defaults.get("unsupported_policy", "warn")))
+    if policy not in ("warn", "error", "ignore"):
+        raise ValueError("unsupported_policy must be warn, error, or ignore")
+    userenv = {}
+    for part in (defaults.get("env") or {}, agent.get("env") or {}, exp.get("env") or {}):
+        for key, value in part.items():
+            userenv[key] = str(value)
+    required = [*defaults.get("requires_env", []), *agent.get("requires_env", []), *exp.get("requires_env", [])]
+    allow_web_search = resolve_allow_web_search(config, exp)
+    allow_mcp_servers = resolve_allow_mcp_servers(config, exp)
+    if False in (allow_web_search, allow_mcp_servers):
+        agent = restrict_tools(agent, {**os.environ, **userenv}, allow_web_search=allow_web_search,
+                               allow_mcp_servers=allow_mcp_servers)
+    if check_required_env:
+        for key in required:
+            if not (userenv.get(key) or os.environ.get(key)):
+                raise EnvironmentError(f"Required environment variable missing: {key}")
+    return agent, inference, cwd, prompt, timeout, policy, userenv
+
+
+def make_run_dir(config: dict, base: Path, name: str) -> Path:
+    # Anchor output to the harness project, independently of launch/config location.
+    harness_root = Path(__file__).resolve().parent.parent
+    root = resolve_path((config.get("defaults") or {}).get("results_dir", "./results"), harness_root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+    folder = root / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{safe_name}-{uuid4().hex[:8]}"
+    folder.mkdir(mode=0o700)
+    return folder
+
+
+def describe_argv(plan: Plan, prompt: Path) -> list[str]:
+    """Metadata must not duplicate long/private prompt text placed on argv."""
+    answer = []
+    for index, arg in enumerate(plan.argv):
+        answer.append(f"<prompt content from {prompt.name}>" if index == plan.prompt_arg_index else arg)
+    return answer
+
+
+def _explicit_resume_id(plan: Plan, kind: str) -> str | None:
+    selectors = {"--resume", "-r"} if kind == "claude" else {"--session", "-s"}
+    for index, arg in enumerate(plan.argv):
+        if index == plan.prompt_arg_index:
+            continue
+        option, separator, value = arg.partition("=")
+        if option not in selectors:
+            continue
+        if not separator and index + 1 < len(plan.argv) and index + 1 != plan.prompt_arg_index:
+            value = plan.argv[index + 1]
+        if _valid_session_id(value):
+            return value
+    return None
+
+
+def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool = False,
+            allow_missing_cwd: bool = False) -> tuple[Plan, dict, dict, Path, Path, int, str, dict]:
+    agent, inference, cwd, prompt, timeout, policy, extra_env = derive(
+        config, exp, base, check_required_env=not dry_run, allow_missing_cwd=dry_run or allow_missing_cwd)
+    plan = build_plan(agent, inference, prompt, run_dir)
+    request_telemetry = exp.get("request_telemetry", agent.get("request_telemetry",
+                                (config.get("defaults") or {}).get("request_telemetry", False)))
+    if not isinstance(request_telemetry, bool):
+        raise ValueError("request_telemetry must be a boolean")
+    if request_telemetry:
+        plan.env.update(AGENT_HARNESS_REQUEST_LOG=str(run_dir / "telemetry" / "provider-requests.jsonl"),
+                        AGENT_HARNESS_INVOCATION_ID=uuid4().hex)
+        if not dry_run:
+            _write_private(Path(plan.env["AGENT_HARNESS_REQUEST_LOG"]), b"", run_dir)
+    allow_web_search = resolve_allow_web_search(config, exp)
+    allow_mcp_servers = resolve_allow_mcp_servers(config, exp)
+    restricted_tools = False in (allow_web_search, allow_mcp_servers)
+    if allow_mcp_servers is False and agent.get("kind") == "codex":
+        guard_codex_mcp(plan, agent)
+    if restricted_tools and agent.get("kind") == "opencode":
+        plan.env["XDG_STATE_HOME"] = str(exp.get("_restricted_state_dir", run_dir / "agent-state"))
+    if plan.unsupported and policy == "error":
+        raise ValueError(f"Unsupported settings for {exp['name']}: {plan.unsupported}")
+    paths = blocked_paths(config, exp, agent, base)
+    plan.launch_prefix = restrict_agent(
+        plan, paths, cwd=cwd, prompt=prompt, run_dir=run_dir,
+        agent_kind=agent.get("kind", "generic"),
+        state_dir=Path(exp.get("_restricted_state_dir", run_dir / "agent-state")),
+        environment={**os.environ, **extra_env, **plan.env}, dry_run=dry_run)
+    report_env = {**os.environ, **extra_env, **plan.env}
+    metadata = {
+        "run_name": exp["name"], "agent_key": exp["agent"],
+        "adapter_kind": agent.get("kind", "generic"), "model": agent.get("default_model"),
+        "cwd": str(cwd), "prompt_file": str(prompt),
+        "prompt_sha256": hashlib.sha256(prompt.read_bytes()).hexdigest(),
+        "requested_inference": redact_configuration(inference, report_env),
+        "agent_parameters": configuration_summary(config, exp)["agent_parameters"],
+        "forwarded_to_cli": plan.forwarded,
+        "unsupported": plan.unsupported,
+        "notes": plan.notes,
+        "argv_redacted": redact_configuration({"args": describe_argv(plan, prompt)}, report_env)["args"],
+        "stdin_prompt": plan.stdin_prompt,
+        "output_format": plan.format,
+        "session_id_hint": plan.session_id,
+        "env_override_names": sorted({*extra_env, *plan.env} - {"__UNSET_CLAUDE_CODE_EFFORT_LEVEL__"}),
+        "timeout_seconds": timeout, "unsupported_policy": policy,
+        "run_dir": str(run_dir), "created_utc": utcnow(),
+    }
+    if not dry_run:
+        metadata.update(process_metadata())
+    if request_telemetry:
+        metadata.update(request_log_file=plan.env["AGENT_HARNESS_REQUEST_LOG"],
+                        request_invocation_id=plan.env["AGENT_HARNESS_INVOCATION_ID"])
+    if paths:
+        metadata["blocked_paths"] = [str(path) for path in paths]
+        metadata["filesystem_restriction"] = "bubblewrap"
+    if allow_web_search is not None:
+        metadata["allow_web_search"] = allow_web_search
+        if allow_web_search is False:
+            metadata["web_search_policy"] = {
+                "native_search": "disabled", "scope": "native_agent_tools",
+                "shell_network_restricted": False,
+            }
+    if allow_mcp_servers is not None:
+        metadata["allow_mcp_servers"] = allow_mcp_servers
+        if allow_mcp_servers is False:
+            metadata["mcp_policy"] = {"mcp_tools": "disabled", "scope": "agent_tools"}
+    if agent.get("kind") == "opencode":
+        metadata[BACKGROUND_WAIT_TIMEOUT_KEY] = background_wait_timeout(config, exp, agent)
+        version, mode = usage_settings(config, exp, agent)
+        if restricted_tools and version is not None:
+            check_opencode_version(version)
+        if restricted_tools:
+            plan.notes.append("Tool restrictions require OpenCode 2.2.6+ hard deny policies.")
+        metadata.update(opencode_version=version, opencode_version_source="configured" if version else "not_probed")
+        metadata[OUTPUT_REASONING_KEY] = mode
+        metrics_url, metrics_api = opencode_session_settings(config, exp, agent)
+        if metrics_url:
+            metadata.update(opencode_metrics_url=metrics_url, opencode_metrics_api=metrics_api)
+    if agent.get("kind") == "claude":
+        version, scope = claude_usage_settings(config, exp, agent)
+        metadata.update(claude_version=version, claude_version_source="configured" if version else "not_probed",
+                        claude_usage_scope=scope)
+    archive, sandbox = project_paths(exp, base)
+    workspace_root = sandbox if sandbox is not None else cwd
+    metadata["workspace_root"] = str(workspace_root)
+    metadata["metrics_subdirectories"] = resolve_metric_subdirectories(exp, workspace_root)
+    metadata["metrics_loc_exclude"] = resolve_metric_loc_exclusions(exp)
+    if archive is not None:
+        metadata["initial_project_tarball"] = str(archive)
+    if sandbox is not None:
+        metadata["sandbox_dir"] = str(sandbox)
+    if "_project_setup" in exp:
+        metadata["project_setup"] = exp["_project_setup"]
+    if agent.get("kind") in {"claude", "codex", "opencode"} and agent.get("_resume_session_id") is not None:
+        metadata["resumed_from_session_id"] = agent["_resume_session_id"]
+    return plan, metadata, agent, cwd, prompt, timeout, policy, extra_env
+
+
+def _end_process_group(proc: subprocess.Popen) -> None:
+    # Children may remain alive after the group leader has exited, including
+    # on a natural nonzero exit. Always finish cleaning up the whole group.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def _valid_session_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", value) is not None
+
+
+def provider_error(result: dict) -> str | None:
+    for event in reversed((result.get("parsed_output") or {}).get("errors", [])):
+        message = (event.get("error") or {}).get("message") or event.get("message")
+        if isinstance(message, str) and message:
+            return redact_configuration(message)
+    return None
+
+
+def _execute_with_retries(config: dict, exp: dict, base: Path, *, run_dir: Path) -> dict:
+    """Retry transient Codex failures within one invocation's timeout budget."""
+    agent, _, _, _, timeout, _, _ = derive(config, exp, base)
+    limit = exp.get("provider_retries", agent.get("provider_retries",
+                    (config.get("defaults") or {}).get("provider_retries", 3)))
+    deadline = time.monotonic() + timeout
+    history = []
+    current = dict(exp)
+    directory = run_dir
+    interrupted = False
+    child_interrupted = False
+    try:
+        for retry in range(limit + 1):
+            if retry:
+                current["timeout_seconds"] = max(1, int(deadline - time.monotonic()))
+            try:
+                result = _execute_once(config, current, base, run_dir=directory)
+            except TaskInterrupted as exc:
+                child_interrupted = True
+                result = exc.result
+                history.append(dict(result))
+                raise
+            requested = current.get("_resume_session_id")
+            observed = (result.get("parsed_output") or {}).get("session_id")
+            if requested and observed and requested != observed:
+                result.update(status="agent_error", agent_error="Codex retry returned a different session than requested")
+            history.append(dict(result))
+            message = provider_error(result) or ""
+            transient = any(text in message.lower() for text in (
+                "high demand", "overloaded", "temporarily unavailable", "service unavailable",
+                "too many requests", "rate limit", "reconnecting...", "reconnect exhausted"))
+            if (agent.get("kind") != "codex" or result.get("status") != "nonzero_exit"
+                    or not transient or retry == limit):
+                break
+            options = argv_parts(agent.get("command", "codex")) + (agent.get("args") or [])
+            if any(arg.split("=", 1)[0] in {
+                    "resume", "fork", "--last", "--all", "--resume", "--continue",
+                    "--session-id", "--thread-id"} for arg in options):
+                break
+            # Unknown tool activity is treated conservatively: preserve the session.
+            parsed = result.get("parsed_output") or {}
+            sid = parsed.get("session_id") or current.get("_resume_session_id")
+            tools = result.get("metrics", {}).get("tool_calls")
+            if tools != 0 or parsed.get("parse_failures", 0) or current.get("_resume_session_id"):
+                if (not _valid_session_id(sid) or agent.get("ephemeral", False)
+                        or "--ephemeral" in options):
+                    break
+                current["_resume_session_id"] = sid
+            delay = min(60, min(60, 15 * 2 ** min(retry, 3)) * random.uniform(0.8, 1.2))
+            if deadline - time.monotonic() < delay + 1:
+                break
+            history[-1]["retry_delay_seconds"] = delay
+            (directory / "metadata.json").write_text(json.dumps(history[-1], indent=2), encoding="utf-8")
+            _retry_sleep(delay)
+            directory = run_dir / f"retry-{retry + 1}"
+            directory.mkdir(mode=0o700)
+    except KeyboardInterrupt:
+        interrupted = True
+        result = dict(history[-1]) if history else {}
+        if not child_interrupted or result.get("status") == "completed":
+            result["status"] = "interrupted"
+    except (OSError, ValueError) as exc:
+        result = _continuation_failure(exp, directory, time.monotonic(), exc)
+        history.append(dict(result))
+    if len(history) > 1 or (history and "retry_delay_seconds" in history[0]):
+        result = dict(result, provider_attempts=history, provider_retry_count=len(history) - 1)
+        result["metrics"] = aggregate_metrics([entry["metrics"] for entry in history])
+    if interrupted:
+        raise TaskInterrupted(result)
+    return result
+
+
+def _extract_result(fmt: str, stdout_path: Path, *, kind: str | None = None) -> dict:
+    """Best-effort extraction; raw output is always preserved."""
+    data = {"format": fmt}
+    if fmt == "json":
+        try:
+            obj = json.loads(stdout_path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                for key in ("session_id", "result", "is_error", "subtype", "num_turns", "usage", "total_cost_usd"):
+                    if key in obj:
+                        data[key] = obj[key]
+            else:
+                data["warning"] = "Structured output was not a JSON object"
+        except (ValueError, OSError) as e:
+            data["warning"] = f"Unable to parse JSON result: {e}"
+    elif fmt == "jsonl":
+        types: dict[str, int] = {}
+        sid = None
+        final_text: list[str] = []
+        errors = []
+        parse_failures = 0
+        with stdout_path.open(encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    parse_failures += 1
+                    continue
+                if not isinstance(event, dict):
+                    parse_failures += 1
+                    continue
+                typ = event.get("type", "<missing>")
+                if not isinstance(typ, str):
+                    parse_failures += 1
+                    continue
+                types[typ] = types.get(typ, 0) + 1
+                if typ == "thread.started" and kind not in {"claude", "opencode"}:
+                    thread_id = event.get("thread_id")
+                    if kind != "codex" or (sid is None and _valid_session_id(thread_id)):
+                        sid = thread_id if thread_id is not None else sid
+                if typ in ("turn.failed", "error"):
+                    errors.append(event)
+                if kind == "opencode" and sid is None and not event.get("parent_tool_use_id"):
+                    for source in (event, event.get("part"), event.get("info")):
+                        if isinstance(source, dict):
+                            candidate = source.get("sessionID", source.get("session_id"))
+                            if _valid_session_id(candidate):
+                                sid = candidate
+                                break
+                elif kind == "claude" and sid is None and not event.get("parent_tool_use_id"):
+                    candidate = event.get("session_id")
+                    if _valid_session_id(candidate):
+                        sid = candidate
+                elif kind not in {"claude", "codex", "opencode"}:
+                    sid = event.get("session_id", event.get("sessionID", sid))
+                item = event.get("item")
+                if typ == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+                    final_text.append(item.get("text", ""))
+                if typ == "result":
+                    for key in ("result", "is_error", "subtype", "num_turns", "usage", "total_cost_usd"):
+                        if key in event:
+                            data[key] = event[key]
+                    if isinstance(event.get("result"), str):
+                        final_text.append(event["result"])
+                if typ == "text" and isinstance(event.get("part"), dict):
+                    final_text.append(event["part"].get("text", ""))
+        data.update(event_counts=types, session_id=sid, parse_failures=parse_failures,
+                    final_text="\n".join(final_text)[-30000:], errors=errors[-3:])
+    return data
+
+
+def _prepare_project(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
+                     validation: ValidationSpec | None = None,
+                     skip_cleanup: bool = False) -> dict | None:
+    archive, sandbox = project_paths(exp, base)
+    if sandbox is None:
+        return None
+    if skip_cleanup:
+        if not sandbox.is_dir():
+            raise ValueError(f"--skip-sandbox-cleanup requires an existing sandbox directory: {sandbox}")
+        return {"sandbox_dir": str(sandbox), "project_roots": [], "prepared": False,
+                "skipped": True, "skip_reason": "--skip-sandbox-cleanup",
+                "cleanup_scope": "none", "cleanup_paths": [], "removed_paths": [],
+                "notes": ["Reusing existing sandbox; archive copy and extraction skipped."]}
+    if archive is None:
+        if not dry_run:
+            sandbox.mkdir(parents=True, exist_ok=True)
+        return {"sandbox_dir": str(sandbox), "project_roots": [], "prepared": not dry_run}
+    harness_root = Path(__file__).resolve().parent.parent
+    protected = [harness_root / "agent_harness", harness_root / "configs", harness_root / "tests",
+                 process_state_directory(),
+                 harness_root / "README.md", harness_root / "pyproject.toml",
+                 resolve_path((config.get("defaults") or {}).get("results_dir", "./results"), harness_root),
+                 resolve_path(exp["prompt_file"], harness_root)]
+    if exp.get("continue_prompt_file"):
+        protected.append(resolve_path(exp["continue_prompt_file"], harness_root))
+    if validation is not None:
+        protected.extend(validation_protected_paths(validation))
+    operation = inspect_project_tarball if dry_run else prepare_project
+    return operation(archive, sandbox, protected_paths=protected)
+
+
+def _project_setup_failure(metadata: dict, exp: dict, run_dir: Path, started: float,
+                           exc: BaseException) -> dict:
+    interrupted = isinstance(exc, KeyboardInterrupt)
+    error = "Project setup interrupted" if interrupted else f"{type(exc).__name__}: {exc}"
+    metadata.update(run_name=exp["name"], run_dir=str(run_dir),
+                    status="interrupted" if interrupted else "launch_error", exit_code=None,
+                    finished_utc=utcnow(), duration_seconds=round(time.monotonic() - started, 3),
+                    metrics=_unavailable_telemetry(error))
+    metadata.setdefault("project_setup", {"prepared": False})["error"] = error
+    if not interrupted:
+        metadata["launch_error"] = error
+    for filename in ("stdout.txt", "stderr.txt"):
+        (run_dir / filename).touch(exist_ok=True)
+    (run_dir / "metadata.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    return metadata
+
+
+def _workspace_options(config: dict, exp: dict, base: Path) -> tuple[Path, dict[str, str], list[str]]:
+    """Choose the whole sandbox as the reporting root, independently of agent cwd."""
+    _, sandbox = project_paths(exp, base)
+    if sandbox is None:
+        defaults = config.get("defaults") or {}
+        agent = resolve_agent(config, exp)
+        root = resolve_path(exp.get("cwd", agent.get("cwd", defaults.get("cwd", "."))), base)
+    else:
+        root = sandbox
+    return root, resolve_metric_subdirectories(exp, root), resolve_metric_loc_exclusions(exp)
+
+
+RECOVERY_STATUSES = frozenset({"timeout", "nonzero_exit"})
+
+
+def recovery_validation_passed(result: dict) -> bool:
+    """Require a fresh recovery check after successful process cleanup."""
+    validation = result.get("validation") or {}
+    return (result.get("status") in RECOVERY_STATUSES
+            and (result.get("process_cleanup") or {}).get("status") == "completed"
+            and validation.get("trigger") == f"after_agent_{result['status']}"
+            and validation.get("status") == "passed" and validation.get("exit_code") == 0)
+
+
+def conditional_success_reason(result: dict) -> str:
+    failure = "agent timeout" if result["status"] == "timeout" else "nonzero agent exit"
+    return f"Independent validation passed after {failure}"
+
+
+def _task_status(result: dict, validation: ValidationSpec | None, *, interrupted: bool = False) -> str:
+    if interrupted:
+        return "failed"
+    if validation is not None and recovery_validation_passed(result):
+        return "conditional_success"
+    if result.get("status") != "completed":
+        return "failed"
+    if validation is not None:
+        return "passed" if result.get("validation", {}).get("status") == "passed" else "failed"
+    return "unverified"
+
+
+def _record_task_status(result: dict, validation: ValidationSpec | None, *, interrupted: bool = False) -> None:
+    result["task_status"] = _task_status(result, validation, interrupted=interrupted)
+    if result["task_status"] == "conditional_success":
+        result["task_status_reason"] = conditional_success_reason(result)
+    else:
+        result.pop("task_status_reason", None)
+
+
+def _continuation_feedback(prompt: Path, validation: dict, destination: Path,
+                           spec: ValidationSpec) -> Path:
+    sections = [prompt.read_text(encoding="utf-8"),
+                "\n\nHarness validation of the previous attempt failed. Fix the failing checks and retry.",
+                "The completion marker does not override these results.",
+                f"Validation status: {validation['status']}; exit code: {validation.get('exit_code')}"]
+    if validation.get("error"):
+        sections.append(str(validation["error"]))
+    for key in ("stdout_file", "stderr_file"):
+        if not validation.get(key):
+            continue
+        path = Path(validation[key])
+        sections.append(f"{key}: {path}")
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, stream.tell() - 12000))
+                tail = stream.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            tail = f"Unable to read validation log: {type(exc).__name__}"
+        sections.append(tail)
+    text = redact_configuration("\n".join(sections), {**os.environ, **spec.env})
+    destination.write_text(text, encoding="utf-8")
+    destination.chmod(0o600)
+    return destination
+
+
+def _continuation_failure(exp: dict, attempt_dir: Path, started: float, exc: BaseException) -> dict:
+    interrupted = isinstance(exc, KeyboardInterrupt)
+    error = ("Continuation preparation interrupted" if interrupted else
+             redact_configuration(f"{type(exc).__name__}: {exc}"))
+    result = {"run_name": exp["name"], "run_dir": str(attempt_dir),
+              "status": "interrupted" if interrupted else "launch_error", "exit_code": None,
+              "duration_seconds": round(time.monotonic() - started, 3), "finished_utc": utcnow(),
+              "metrics": _unavailable_telemetry(error)}
+    if not interrupted:
+        result["launch_error"] = error
+    for filename in ("stdout.txt", "stderr.txt"):
+        (attempt_dir / filename).touch(exist_ok=True)
+    return result
+
+
+def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
+            skip_sandbox_cleanup: bool = False) -> dict:
+    # Resume IDs belong only to retries of this call, never a subsequent run.
+    exp = dict(exp)
+    exp.pop("_resume_session_id", None)
+    loops = exp.get("max_continue_loops", 0)
+    marker = exp.get("successful_marker")
+    if isinstance(loops, bool) or not isinstance(loops, int) or loops < 0:
+        raise ValueError("max_continue_loops must be a nonnegative integer")
+    if marker is not None and (not isinstance(marker, str) or not marker):
+        raise ValueError("successful_marker must be a nonempty string")
+    continuation_agent = resolve_agent(config, exp)
+    retries = exp.get("provider_retries", continuation_agent.get("provider_retries",
+                      (config.get("defaults") or {}).get("provider_retries", 3)))
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError("provider_retries must be a nonnegative integer")
+    continuation_kind = continuation_agent.get("kind", "generic")
+    session_continuation = continuation_kind in {"claude", "codex", "opencode"} and loops > 0
+    if session_continuation:
+        args = continuation_agent.get("args") or []
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("'args' must be a list of strings")
+        options = argv_parts(continuation_agent.get("command", continuation_kind)) + args
+        selectors = {
+            "codex": {"resume", "fork", "--last", "--all", "--resume", "--continue", "--session-id", "--thread-id"},
+            "claude": {"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"},
+            "opencode": {"--session", "-s", "--continue", "-c", "--fork"},
+        }[continuation_kind]
+        if continuation_kind == "codex" and (continuation_agent.get("ephemeral", False) or any(
+                arg.split("=", 1)[0] == "--ephemeral" for arg in options)):
+            raise ValueError("Codex continuation requires session persistence; set ephemeral=false and remove --ephemeral")
+        if continuation_kind == "claude" and any(
+                arg.split("=", 1)[0] == "--no-session-persistence" for arg in options):
+            raise ValueError("Claude continuation requires session persistence; remove --no-session-persistence")
+        if any(arg.split("=", 1)[0] in selectors for arg in options):
+            raise ValueError(f"{continuation_kind.capitalize()} automatic continuation cannot be combined with explicit resume/fork/session selectors")
+    validation = None
+    if "validation" in exp:
+        _, _, default_cwd, _, _, _, _ = derive(config, exp, base, check_required_env=False,
+                                               allow_missing_cwd=True)
+        validation = resolve_validation(exp, base, default_cwd)
+    validation_plan = describe_validation(validation) if validation is not None else None
+    continuation = exp.get("continue_prompt_file")
+    if loops and ((marker is None and validation is None) or not isinstance(continuation, str) or not continuation):
+        raise ValueError("Continuation requires successful_marker or validation, and continue_prompt_file")
+    if continuation is not None:
+        if not isinstance(continuation, str) or not continuation:
+            raise ValueError("continue_prompt_file must be a nonempty path string")
+        continuation = resolve_path(continuation, Path(__file__).resolve().parent.parent)
+        if not continuation.is_file():
+            raise FileNotFoundError(f"Continuation prompt file does not exist: {continuation}")
+    if dry_run:
+        result = _execute_once(config, exp, base, dry_run=True)
+        setup = _prepare_project(config, exp, base, dry_run=True, validation=validation,
+                                 skip_cleanup=skip_sandbox_cleanup)
+        if setup is not None:
+            result["project_setup"] = setup
+        result.update(continue_prompt_file=str(continuation) if continuation else None,
+                      successful_marker=marker, max_continue_loops=loops, task_status="unverified")
+        if validation_plan is not None:
+            result["validation"] = validation_plan
+        return result
+
+    run_dir = make_run_dir(config, base, exp["name"])
+    exp["_restricted_state_dir"] = str(run_dir / "agent-state")
+    attempts = []
+    continuation_session_id = None
+    started = time.monotonic()
+    snapshot = None
+    snapshot_error = None
+    workspace_root = None
+    metric_subdirectories = {}
+    metric_loc_exclude = []
+    try:
+        workspace_root, metric_subdirectories, metric_loc_exclude = _workspace_options(config, exp, base)
+    except (OSError, ValueError, KeyError, TypeError):
+        # Normal preparation below records configuration errors durably.
+        pass
+    interrupted = False
+    setup_failed = False
+    if any(key in exp for key in ("initial_project_tarball", "sandbox_dir")):
+        setup_metadata: dict = {}
+        try:
+            # Check prompts, cwd constraints, CLI mappings and credentials before
+            # replacing a previous project. The sandbox may not exist yet.
+            _, setup_metadata, _, _, _, _, _, _ = prepare(config, exp, base, run_dir, allow_missing_cwd=True)
+            setup_metadata.update(status="preparing_project", exit_code=None)
+            (run_dir / "metadata.json").write_text(json.dumps(setup_metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+            setup = _prepare_project(config, exp, base, validation=validation,
+                                     skip_cleanup=skip_sandbox_cleanup)
+            setup_metadata["project_setup"] = setup
+            exp = dict(exp, _project_setup=setup)
+            derive(config, exp, base)  # An explicitly selected project cwd must now exist.
+        except (Exception, KeyboardInterrupt) as exc:
+            setup_failed = True
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            result = _project_setup_failure(setup_metadata, exp, run_dir, started, exc)
+            snapshot_error = "Workspace baseline unavailable because project setup did not finish"
+            found = None
+            attempts.append(dict(result, successful_marker_found=found))
+    if not setup_failed:
+        try:
+            derive(config, exp, base)
+            workspace_root, metric_subdirectories, metric_loc_exclude = _workspace_options(config, exp, base)
+            results_exclusion = run_dir.parent if workspace_root in run_dir.parent.parents else run_dir
+            snapshot = WorkspaceSnapshot(workspace_root, exclude_paths=(results_exclusion, process_state_directory()),
+                                         subdirectories=metric_subdirectories, loc_exclude_patterns=metric_loc_exclude)
+        except Exception as exc:
+            snapshot_error = f"Workspace baseline unavailable: {type(exc).__name__}: {exc}"
+        except KeyboardInterrupt:
+            interrupted = True
+            snapshot_error = "Workspace baseline interrupted before launching the agent"
+            result = {"run_name": exp["name"], "run_dir": str(run_dir), "status": "interrupted",
+                      "exit_code": None, "metrics": _unavailable_telemetry(snapshot_error)}
+            if "_project_setup" in exp:
+                result["project_setup"] = exp["_project_setup"]
+            found = None
+            attempts.append(dict(result, successful_marker_found=found))
+    try:
+        for index in range(0 if interrupted or setup_failed else loops + 1):
+            attempt_exp = dict(exp)
+            attempt_dir = run_dir / f"continue-{index}" if index else run_dir
+            attempt_started = time.monotonic()
+            try:
+                if index:
+                    attempt_exp["prompt_file"] = str(continuation)
+                    attempt_dir.mkdir(mode=0o700)
+                    if session_continuation:
+                        if not _valid_session_id(continuation_session_id):
+                            source = "thread.started thread_id" if continuation_kind == "codex" else "session ID"
+                            raise ValueError(f"Cannot resume {continuation_kind.capitalize()} continuation: the previous invocation did not provide a valid {source}")
+                        attempt_exp["_resume_session_id"] = continuation_session_id
+                        if continuation_kind == "claude":
+                            attempt_exp["_claude_usage_before"] = attempts[-1].get("metrics", {}).get("claude_usage_snapshot")
+                    previous_validation = attempts[-1].get("validation")
+                    if validation is not None and previous_validation and previous_validation["status"] != "passed":
+                        attempt_exp["prompt_file"] = str(_continuation_feedback(
+                            continuation, previous_validation, attempt_dir / "continuation_prompt.txt", validation))
+                result = _execute_with_retries(config, attempt_exp, base, run_dir=attempt_dir)
+            except TaskInterrupted as exc:
+                # _execute_once has already stopped the child and saved its metrics.
+                interrupted = True
+                result = exc.result
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                interrupted = isinstance(exc, KeyboardInterrupt)
+                result = _continuation_failure(exp, attempt_dir, attempt_started, exc)
+            if result["status"] == "completed" and agent_reported_error(result):
+                result["status"] = "agent_error"
+            if session_continuation and result["status"] == "completed":
+                observed_session_id = (result.get("parsed_output") or {}).get("session_id")
+                requested_session_id = (continuation_session_id if index else
+                                        result.get("session_id_hint") if continuation_kind == "claude" else None)
+                if (requested_session_id is not None and observed_session_id is not None
+                        and observed_session_id != requested_session_id):
+                    result.update(status="agent_error", agent_error=(
+                        f"{continuation_kind.capitalize()} returned a different session than requested; conversation history was not preserved"))
+                elif _valid_session_id(observed_session_id):
+                    continuation_session_id = observed_session_id
+                elif _valid_session_id(requested_session_id):
+                    continuation_session_id = requested_session_id
+            try:
+                found = completion_marker_found(result, Path(result.get("run_dir", attempt_dir)) / "stdout.txt", marker)
+            except OSError as exc:
+                found = None
+                result.update(status="launch_error", launch_error=redact_configuration(
+                    f"Unable to read completion output: {type(exc).__name__}: {exc}"))
+            except KeyboardInterrupt:
+                found = None
+                interrupted = True
+            result["successful_marker_found"] = found
+            if validation is not None:
+                result["validation"] = {**validation_plan, "status": "not_run", "exit_code": None}
+                recovery = (result["status"] in RECOVERY_STATUSES
+                            and (result.get("process_cleanup") or {}).get("status") == "completed")
+                if not interrupted and (result["status"] == "completed" or recovery):
+                    validation_started = time.monotonic()
+                    trigger = f"after_agent_{result['status']}" if recovery else None
+                    try:
+                        if recovery:
+                            result["validation"] = run_validation(validation, attempt_dir, trigger=trigger)
+                        else:
+                            result["validation"] = run_validation(validation, attempt_dir)
+                    except (OSError, ValueError, KeyboardInterrupt) as exc:
+                        was_interrupted = isinstance(exc, KeyboardInterrupt)
+                        result["validation"] = {**validation_plan,
+                            "status": "interrupted" if was_interrupted else "launch_error", "exit_code": None,
+                            "duration_seconds": round(time.monotonic() - validation_started, 3),
+                            "error": redact_configuration(f"{type(exc).__name__}: {exc}")}
+                        if trigger is not None:
+                            result["validation"]["trigger"] = trigger
+                    if result["validation"]["status"] == "interrupted":
+                        interrupted = True
+            _record_task_status(result, validation, interrupted=interrupted)
+            (attempt_dir / "metadata.json").write_text(
+                json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+            attempts.append(dict(result, successful_marker_found=found))
+            if interrupted or result["status"] != "completed":
+                break
+            if validation is not None:
+                if result["validation"]["status"] == "passed":
+                    break
+            elif marker is None or found:
+                break
+    finally:
+        workspace = _workspace_result(snapshot, snapshot_error, root=workspace_root,
+                                      subdirectories=metric_subdirectories, loc_exclude_patterns=metric_loc_exclude)
+        if workspace.pop("_interrupted", False):
+            interrupted = True
+            if result["status"] == "completed":
+                result["status"] = "interrupted"
+    result = dict(result)
+    result.update(run_dir=str(run_dir), attempts=attempts,
+                  continue_prompt_file=str(continuation) if continuation else None,
+                  successful_marker=marker, successful_marker_found=found,
+                  max_continue_loops=loops, continue_loops=len(attempts) - 1)
+    file_report = workspace.pop("workspace_changes")
+    result["metrics"] = _merge_metrics(aggregate_metrics([a["metrics"] for a in attempts]), workspace)
+    result["metrics"]["subdirectories"] = {
+        name: {key: value for key, value in summary.items() if key not in ("files", "directories")}
+        for name, summary in file_report["subdirectories"].items()
+    }
+    try:
+        result["workspace_changes"] = write_workspace_changes(file_report, run_dir)
+    except (OSError, KeyboardInterrupt) as exc:
+        result["workspace_changes"], _ = split_workspace_changes(file_report)
+        result["workspace_changes"]["files_changed_file"] = None
+        # A signal may arrive immediately after the atomic rename succeeded.
+        # Keep an already-complete artifact rather than reporting it missing.
+        destination = run_dir / FILES_CHANGED_FILENAME
+        try:
+            if (not destination.is_symlink() and destination.is_file()
+                    and json.loads(destination.read_text(encoding="utf-8")) == file_report):
+                result["workspace_changes"]["files_changed_file"] = FILES_CHANGED_FILENAME
+        except (OSError, ValueError):
+            pass
+        if isinstance(exc, KeyboardInterrupt):
+            interrupted = True
+            if result["status"] == "completed":
+                result["status"] = "interrupted"
+            note = "Writing the per-file change report was interrupted"
+        else:
+            note = f"Unable to write per-file change report: {type(exc).__name__}: {exc}"
+        if result["workspace_changes"]["files_changed_file"] is None:
+            note += "; per-file details are unavailable."
+        else:
+            note += "; the completed per-file artifact was retained."
+        result["workspace_changes"].setdefault("notes", []).append(note)
+        result["metrics"]["notes"].append(note)
+    result["duration_seconds"] = round(time.monotonic() - started, 3)
+    result["metrics"]["duration_seconds"] = result["duration_seconds"]
+    result["metrics"]["coverage"]["duration_seconds"] = "complete"
+    result["metrics"]["sources"].append("monotonic_clock")
+    if validation is not None:
+        result.setdefault("validation", {**validation_plan, "status": "not_run", "exit_code": None})
+        for attempt in attempts:
+            attempt.setdefault("validation", {**validation_plan, "status": "not_run", "exit_code": None})
+    if result["status"] == "completed":
+        if interrupted:
+            result["status"] = "interrupted"
+        elif validation is not None and result["validation"]["status"] != "passed":
+            result["status"] = "validation_failed"
+        elif validation is None and marker is not None and not found:
+            result["status"] = "marker_not_found"
+    _record_task_status(result, validation, interrupted=interrupted)
+    for attempt in attempts:
+        attempt.setdefault("task_status", _task_status(attempt, validation))
+    (run_dir / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    if interrupted:
+        raise TaskInterrupted(result)
+    return result
+
+
+def _merge_metrics(*blocks: dict) -> dict:
+    result: dict[str, Any] = {"coverage": {}, "sources": [], "notes": []}
+    for block in blocks:
+        result.update({key: value for key, value in block.items()
+                       if key not in ("coverage", "sources", "notes")})
+        result["coverage"].update(block.get("coverage", {}))
+        for key in ("sources", "notes"):
+            result[key] = list(dict.fromkeys([*result[key], *block.get(key, [])]))
+    return result
+
+
+def _workspace_result(snapshot: WorkspaceSnapshot | None, error: str | None, *,
+                      root: Path | None = None, subdirectories: dict[str, str] | None = None,
+                      loc_exclude_patterns: list[str] | None = None) -> dict:
+    interrupted = False
+    try:
+        if snapshot is not None:
+            return snapshot.finish()
+    except Exception as exc:
+        error = f"Workspace metrics unavailable: {type(exc).__name__}: {exc}"
+    except KeyboardInterrupt:
+        interrupted = True
+        error = "Workspace comparison interrupted; file and line metrics unavailable"
+    finally:
+        if snapshot is not None:
+            snapshot.close()
+    report = unavailable_workspace_changes(root, subdirectories, note=error,
+                                          loc_exclude_patterns=loc_exclude_patterns or ())
+    return {**{key: value for key, value in report["overall"].items() if key != "files"},
+            "sources": [], "notes": [error] if error else [], "_interrupted": interrupted,
+            "workspace_changes": report}
+
+
+def _execute_once(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
+                  run_dir: Path | None = None) -> dict:
+    if dry_run:
+        return _execute_once_impl(config, exp, base, dry_run=True)
+    if run_dir is None:
+        run_dir = make_run_dir(config, base, exp["name"])
+    started = time.monotonic()
+    try:
+        return _execute_once_impl(config, exp, base, run_dir=run_dir)
+    except (Exception, KeyboardInterrupt) as exc:
+        # Preparation and collection can fail before/after the subprocess's
+        # own finally block. Still produce a durable failed invocation.
+        metadata_path = run_dir / "metadata.json"
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict):
+                metadata = {}
+        except (OSError, ValueError):
+            metadata = {}
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        # Preserve a known process failure even if finalization is interrupted.
+        prior_failure = metadata.get("status") in ("nonzero_exit", "timeout", "launch_error")
+        metadata.update(run_name=exp["name"], run_dir=str(run_dir),
+                        status=metadata["status"] if prior_failure else "interrupted" if interrupted else "launch_error",
+                        finished_utc=utcnow(), duration_seconds=round(time.monotonic() - started, 3))
+        metadata.setdefault("exit_code", None)
+        note = ("Metrics collection interrupted" if interrupted else
+                f"Invocation setup/finalization failed: {type(exc).__name__}: {exc}")
+        if not interrupted:
+            metadata["launch_error"] = f"{type(exc).__name__}: {exc}"
+        elif prior_failure:
+            metadata["metrics_collection_interrupted"] = True
+        if "metrics" not in metadata:
+            metadata["metrics"] = _unavailable_telemetry(note)
+        elif interrupted:
+            for key, coverage in metadata["metrics"].get("coverage", {}).items():
+                if coverage == "complete":
+                    metadata["metrics"]["coverage"][key] = "partial"
+        # Setup errors may occur before either log has been opened.
+        for filename in ("stdout.txt", "stderr.txt"):
+            (run_dir / filename).touch(exist_ok=True)
+        metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+        if interrupted:
+            raise TaskInterrupted(metadata) from None
+        return metadata
+
+
+def _unavailable_telemetry(note: str) -> dict:
+    keys = METRIC_KEYS
+    return {**dict.fromkeys(keys), "tool_calls_by_type": None,
+            "coverage": dict.fromkeys((*keys, "tool_calls_by_type"), "unavailable"),
+            "sources": [], "notes": [note]}
+
+
+def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
+                       run_dir: Path | None = None) -> dict:
+    if dry_run:
+        # Dry run never creates output directories or invokes real agents.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="agent-harness-plan-") as d:
+            plan, metadata, _, cwd, prompt, _, _, userenv = prepare(config, exp, base, Path(d), dry_run=True)
+            env, overrides, unset = build_environment(userenv, plan.env)
+            argv = [arg.replace(d, "<run_dir>") for arg in plan.argv]
+            overrides = {name: value.replace(d, "<run_dir>") for name, value in overrides.items()}
+            metadata.update(describe_launch(argv, cwd, prompt, stdin_prompt=plan.stdin_prompt,
+                                           prompt_arg_index=plan.prompt_arg_index, environment=env,
+                                           overrides=overrides, unset=unset))
+            metadata["env_override_names"] = sorted(overrides)
+            metadata["requested_inference"] = redact_configuration(metadata["requested_inference"], env)
+            metadata["agent_parameters"] = redact_configuration(metadata["agent_parameters"], env)
+        metadata["run_dir"] = "<created at execution>"
+        metadata["argv_redacted"] = [str(arg).replace(d, "<run_dir>") for arg in metadata["argv_redacted"]]
+        return metadata
+
+    if run_dir is None:
+        run_dir = make_run_dir(config, base, exp["name"])
+    plan, metadata, agent, cwd, prompt, timeout, policy, userenv = prepare(config, exp, base, run_dir)
+    metadata_path = run_dir / "metadata.json"
+    if plan.unsupported and policy == "warn":
+        metadata["warning"] = "Some requested parameters could not be mapped. See unsupported."
+    metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    env, overrides, unset = build_environment(userenv, plan.env)
+    metadata.update(describe_launch(plan.argv, cwd, prompt, stdin_prompt=plan.stdin_prompt,
+                                   prompt_arg_index=plan.prompt_arg_index, environment=env,
+                                   overrides=overrides, unset=unset))
+    metadata["env_override_names"] = sorted(overrides)
+    metadata["requested_inference"] = redact_configuration(metadata["requested_inference"], env)
+    metadata["agent_parameters"] = redact_configuration(metadata["agent_parameters"], env)
+    if metadata["adapter_kind"] == "claude" and metadata.get("claude_version") is None:
+        version, note = detect_claude_version(agent.get("command", "claude"), cwd, env,
+                                             command_prefix=plan.launch_prefix)
+        metadata.update(claude_version=version, claude_version_source="detected" if version else "unknown")
+        if note:
+            metadata["notes"].append(note)
+    if exp.get("_claude_usage_before"):
+        metadata["claude_usage_before"] = exp["_claude_usage_before"]
+    if metadata["adapter_kind"] == "opencode" and metadata.get("opencode_version") is None:
+        version, note = detect_version(agent.get("command", "opencode"), cwd, env,
+                                       command_prefix=plan.launch_prefix)
+        metadata.update(opencode_version=version, opencode_version_source="detected" if version else "unknown")
+        if note:
+            metadata["notes"].append(note)
+    if metadata["adapter_kind"] == "opencode" and False in (
+            metadata.get("allow_web_search"), metadata.get("allow_mcp_servers")):
+        check_opencode_version(metadata.get("opencode_version"))
+    checkpoint = None
+    checkpoint_note = None
+    opencode_before = None
+    resume_id = agent.get("_resume_session_id") or _explicit_resume_id(plan, metadata["adapter_kind"])
+    if metadata["adapter_kind"] == "opencode" and metadata.get("opencode_metrics_url") and resume_id:
+        opencode_before = snapshot_opencode(metadata["opencode_metrics_url"], resume_id, env,
+                                            api=metadata["opencode_metrics_api"])
+        _write_private(run_dir / "telemetry" / "opencode-before.json",
+                       (json.dumps(opencode_before) + "\n").encode(), run_dir)
+    if metadata["adapter_kind"] in {"codex", "claude"} and resume_id is not None:
+        try:
+            checkpoint = checkpoint_transcripts(metadata["adapter_kind"], resume_id, env, run_dir)
+            if checkpoint is not None:
+                metadata["transcript_checkpoint_file"] = str(run_dir / "telemetry" / "checkpoint.json")
+                metadata["transcript_scope"] = "pending_invocation_delta"
+                if metadata["adapter_kind"] == "claude" and not metadata.get("claude_usage_before"):
+                    models = checkpoint["files"][checkpoint["source"]].get("model_usage")
+                    parsed = _claude_model_usage(models or {}, require_complete=True)
+                    if parsed is not None:
+                        minimum = {key: sum(info.get("observed_usage", {}).get(key, 0)
+                                            for info in checkpoint["files"].values()) for key in TOKEN_KEYS}
+                        fresh_minimum = minimum["input_tokens"]
+                        minimum["input_tokens"] += sum(minimum[key] for key in TOKEN_KEYS[2:])
+                        coverage = {key: "complete" if parsed[key] is not None and parsed[key] >= minimum[key]
+                                    else "unavailable" for key in TOKEN_KEYS}
+                        if (any(coverage[key] != "complete" for key in TOKEN_KEYS[2:])
+                                or parsed["input_tokens"] is None
+                                or parsed["input_tokens"] - sum(parsed[key] for key in TOKEN_KEYS[2:]) < fresh_minimum):
+                            coverage["input_tokens"] = "unavailable"
+                        metadata["claude_usage_before"] = {
+                            "session_id": resume_id, "model_usage": models, "scope": "session_cumulative",
+                            "coverage": coverage,
+                        }
+            else:
+                checkpoint_note = "Resume transcript unavailable before launch; using current CLI telemetry only."
+        except Exception as exc:
+            checkpoint_note = f"Unable to checkpoint resume transcript: {type(exc).__name__}: {exc}"
+    metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_path, err_path = run_dir / "stdout.txt", run_dir / "stderr.txt"
+    start = time.monotonic()
+    status = "completed"
+    returncode: int | None = None
+    exception = None
+    try:
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            input_fp = prompt.open("rb") if plan.stdin_prompt else open(os.devnull, "rb")
+            with input_fp:
+                proc = subprocess.Popen(plan.argv, cwd=cwd, env=env, stdin=input_fp,
+                                        stdout=out, stderr=err, start_new_session=True)
+                try:
+                    track_process(proc)
+                    if metadata["adapter_kind"] == "opencode" and metadata[BACKGROUND_WAIT_TIMEOUT_KEY]:
+                        returncode = wait_for_opencode(
+                            proc, out_path, timeout=timeout,
+                            background_timeout=metadata[BACKGROUND_WAIT_TIMEOUT_KEY], session_id=plan.session_id)
+                    else:
+                        returncode = proc.wait(timeout=timeout)
+                except OpenCodeBackgroundWaitTimeout as exc:
+                    status = "timeout"
+                    metadata["timeout_reason"] = (
+                        f"OpenCode waited {exc.timeout} seconds for background jobs "
+                        "without new model or tool activity")
+                    metadata["opencode_background_wait"] = redact_configuration(
+                        {"session_id": exc.session_id, "jobs": exc.jobs}, env)
+                except subprocess.TimeoutExpired:
+                    status = "timeout"
+                except KeyboardInterrupt:
+                    status = "interrupted"
+                    raise
+                except OSError:
+                    status = "launch_error"
+                    raise
+                finally:
+                    if status in {"timeout", "interrupted", "launch_error"} or returncode not in (None, 0):
+                        try:
+                            _end_process_group(proc)
+                        except OSError as exc:
+                            metadata["process_cleanup"] = {"status": "failed", "error": redact_configuration(
+                                f"{type(exc).__name__}: {exc}", env)}
+                        else:
+                            metadata["process_cleanup"] = {"status": "completed"}
+                        returncode = proc.returncode
+        if status == "completed" and returncode != 0:
+            status = "nonzero_exit"
+    except (OSError, ValueError) as e:
+        status = "launch_error"
+        exception = f"{type(e).__name__}: {e}"
+    finally:
+        metadata.update(status=status, exit_code=returncode, finished_utc=utcnow(),
+                        duration_seconds=round(time.monotonic() - start, 3))
+        if exception:
+            metadata["launch_error"] = exception
+        # Persist the process outcome before potentially lengthy log collection.
+        metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+        if out_path.exists():
+            try:
+                metadata["parsed_output"] = _extract_result(plan.format, out_path, kind=metadata["adapter_kind"])
+            except Exception as e:
+                metadata["parse_error"] = f"{type(e).__name__}: {e}"
+        kind = metadata["adapter_kind"]
+        transcript = None
+        telemetry_notes = [checkpoint_note] if checkpoint_note else []
+        # Session selectors may be embedded in command as well as args.
+        planned_options = [arg.split("=", 1)[0] for arg in plan.argv]
+        resumed = (kind in {"claude", "codex", "opencode"} and agent.get("_resume_session_id") is not None) or (kind == "claude" and any(
+            option in ("--resume", "--continue", "-r", "-c")
+            for option in planned_options)) or (kind == "codex" and (
+                "resume" in agent.get("args", [])))
+        user_selected_session = any(
+            arg.split("=", 1)[0] in ("--resume", "--continue", "-r", "-c", "--session-id")
+            for arg in agent.get("args", []))
+        session_is_fresh = (kind == "claude" and plan.session_id is not None and not resumed
+                            and not user_selected_session and planned_options.count("--session-id") == 1)
+        session_id = (plan.session_id if session_is_fresh else
+                      metadata.get("parsed_output", {}).get("session_id") or plan.session_id)
+        opencode_capture = None
+        if kind == "opencode" and session_id and metadata.get("opencode_metrics_url"):
+            opencode_capture = snapshot_opencode(metadata["opencode_metrics_url"], session_id, env,
+                                                 api=metadata["opencode_metrics_api"])
+            capture_path = run_dir / "telemetry" / "opencode-after.json"
+            _write_private(capture_path, (json.dumps(opencode_capture) + "\n").encode(), run_dir)
+            metadata["opencode_session_usage_file"] = str(capture_path)
+        if not resumed or checkpoint is not None:
+            try:
+                if checkpoint is not None:
+                    transcript = preserve_transcript(kind, session_id, env, run_dir, checkpoint=checkpoint)
+                    if transcript is None:
+                        telemetry_notes.append("Resume transcript disappeared; using current CLI telemetry only.")
+                else:
+                    transcript = preserve_transcript(kind, session_id, env, run_dir)
+            except Exception as exc:
+                telemetry_notes.append(f"Unable to preserve transcript: {type(exc).__name__}: {exc}")
+        else:
+            telemetry_notes.append("Resumed session: metrics use this invocation's stream; historical transcript excluded.")
+        metadata["transcript_scope"] = ("invocation_delta" if checkpoint is not None else "session") if transcript else "cli_only"
+        if checkpoint is not None and transcript is not None:
+            telemetry_notes.append(f"Resumed {kind.capitalize()} session: metrics use the checkpointed invocation delta; prior response IDs excluded.")
+        try:
+            metadata["metrics"] = collect_metrics(
+                kind, plan.format, out_path, status,
+                session_id=session_id, session_is_fresh=session_is_fresh,
+                transcript_path=transcript,
+                opencode_version=metadata.get("opencode_version"),
+                opencode_output_includes_reasoning=metadata.get(OUTPUT_REASONING_KEY, "auto"),
+                response_ids_before=({tuple(identity) for identity in checkpoint["response_ids"]}
+                                     if checkpoint is not None and transcript is not None else None),
+                codex_usage_before=(checkpoint.get("token_usage_before")
+                                    if checkpoint is not None and transcript is not None else None),
+                codex_resumed=(kind == "codex" and resumed),
+                claude_version=metadata.get("claude_version"),
+                claude_usage_scope=metadata.get("claude_usage_scope", "auto"),
+                claude_usage_before=metadata.get("claude_usage_before"),
+                opencode_session_snapshot=opencode_capture, opencode_session_before=opencode_before,
+                opencode_resumed=(kind == "opencode" and (resumed or any(
+                    option in {"--session", "-s", "--continue", "-c", "--fork"} for option in planned_options))),
+                request_log_path=Path(metadata["request_log_file"]) if metadata.get("request_log_file") else None,
+                invocation_id=metadata.get("request_invocation_id"),
+                claude_request_ids_before=set(checkpoint.get("request_ids", [])) if checkpoint else None,
+            )
+        except Exception as exc:
+            metadata["metrics"] = _unavailable_telemetry(f"Telemetry unavailable: {type(exc).__name__}: {exc}")
+        metadata["metrics"].setdefault("notes", []).extend(telemetry_notes)
+        if transcript is not None:
+            metadata["transcript_file"] = str(transcript)
+        metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    return metadata

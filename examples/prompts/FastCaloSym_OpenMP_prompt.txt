@@ -1,0 +1,5 @@
+Investigate FastCaloSim OpenMP target offloading and RNG reproducibility.
+Inspect relevant code before proposing changes. Compare CUDA and OpenMP paths,
+including how nhits > MIN_GPU_HITS affects RNG consumption. Report verified
+findings, tests actually executed, and unresolved issues. Do not claim success
+for commands that were blocked or not run.

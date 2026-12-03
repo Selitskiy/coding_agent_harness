@@ -1,0 +1,95 @@
+{
+  "defaults": {
+    "cwd": "~/CodeExp",
+    "results_dir": "./results",
+    "timeout_seconds": 1800,
+    "unsupported_policy": "warn"
+  },
+  "agents": {
+    "claude": {
+      "kind": "claude",
+      "command": "claude",
+      "default_model": "GLM-5.3-Flash",
+      "requires_env": [
+        "BRAIN_API_KEY",
+        "HOME"
+      ],
+      "debug": true,
+      "args": [
+        "--settings",
+        "$HOME/.claude/settings.brain.json",
+        "--allowedTools",
+        "Bash",
+        "--permission-mode",
+        "acceptEdits"
+      ],
+      "claude_settings": {
+        "ultracode": true
+      },
+      "inference": {
+        "reasoning_effort": "max",
+        "context_window": 128000,
+        "max_output_tokens": 8192
+      }
+    },
+    "codex": {
+      "kind": "codex",
+      "command": "codex",
+      "default_model": "gpt-6",
+      "ephemeral": false,
+      "args": [
+        "--sandbox",
+        "read-only"
+      ],
+      "inference": {
+        "reasoning_effort": "high",
+        "context_window": 128000,
+        "auto_compact_tokens": 96000,
+        "text_verbosity": "low"
+      }
+    },
+    "opencode-default": {
+      "kind": "opencode",
+      "command": "opencode",
+      "opencode_agent": "opencode-default",
+      "default_model": "brain/gemma-4-26b",
+      "requires_env": [
+        "BRAIN_API_KEY"
+      ],
+      "inference": {
+        "reasoning_effort": "high",
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "context_window": 32768,
+        "max_output_tokens": 8192,
+        "compaction_reserved": 12288
+      }
+    },
+    "third-party": {
+      "kind": "generic",
+      "command": [
+        "custom-llm-agent",
+        "run",
+        "--batch"
+      ],
+      "prompt_transport": "stdin",
+      "format": "text",
+      "parameter_flags": {
+        "model": "--model",
+        "reasoning_effort": "--reasoning",
+        "temperature": "--temperature",
+        "top_p": "--top-p"
+      }
+    }
+  },
+  "experiments": [
+    {
+      "name": "test-claude",
+      "agent": "claude",
+      "prompt_file": "./configs/prompts/test.txt",
+      "continue_prompt_file": "./configs/prompts/continue.txt",
+      "successful_marker": "TASK_COMPLETED",
+      "max_continue_loops": 3
+    }
+  ]
+}

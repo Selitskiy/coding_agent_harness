@@ -1,0 +1,523 @@
+# Coding Agent Harness
+
+Configurable, dependency-free Python 3.10+ CLI runner for **Claude Code**, **Codex CLI**, **OpenCode**, and arbitrary other command-line coding agents. Designed for Linux/macOS research and reproducible experiments.
+
+## Installation and quick start
+
+```bash
+cd coding_agent_harness
+python3 -m pip install -e .    # optional: alternatively PYTHONPATH=. python -m agent_harness
+cp examples/experiments.json experiments.json
+# edit experiments.json: cwd, default_model, prompts, permissions, etc.
+agent-harness --config experiments.json --list
+agent-harness --config experiments.json --only fastcalo-claude --dry-run
+agent-harness --config experiments.json --only fastcalo-claude
+# Override model or inference parameters without editing JSON:
+agent-harness --config experiments.json --only fastcalo-gemma \
+  --model brain/gpt-oss-120b --set reasoning_effort=high --set temperature=0.4
+# Provider-specific options (exact SDK key required):
+agent-harness --config experiments.json --only fastcalo-gemma \
+  --set provider_options.topK=40 --dry-run
+# Each repeat starts a new CLI session, but uses the SAME cwd unless you isolate it:
+agent-harness --config experiments.json --only fastcalo-gemma --repeat 3
+```
+
+**Note:** The bundled `examples/experiments.json` refers to `~/CodeExp` and example prompt files inside `examples/prompts`. Run it directly with `--config examples/experiments.json` after updating `cwd`. The user-provided `FastCaloSym_OpenMP_prompt.txt` was not available here; the included file is an illustrative placeholder. Replace it with your full actual prompt. Your global `~/.config/opencode/opencode.json` must already define the BRAIN provider and model; supply `BRAIN_API_KEY` in the process environment. **Do not put secrets into the config.**
+
+## Cleanup of previous harness processes
+
+Each fresh CLI launch automatically terminates previous harness launches and their owned local processes for the **same harness checkout and OS user**, including launches still running. Cleanup runs once before the experiment/repeat loops and before sandbox preparation. Experiments, `--repeat`, provider retries, continuations, validators, and helper commands share the new launch's ownership ID; they never trigger startup cleanup themselves. Calling the Python `execute()` function directly does not replace other harness launches.
+
+Cleanup sends `SIGTERM`, waits up to five seconds, then sends `SIGKILL` to survivors. The previous harness handles `SIGTERM` as an interruption, stopping its current invocation and further scheduling. Startup proceeds only after discovered owned processes have stopped; permission failures or surviving processes abort startup with exit code 2. Unrelated agent sessions are excluded. The current process and its ancestors are protected, so a nested harness cannot replace the harness that launched it.
+
+```bash
+# Allow ten seconds for graceful shutdown:
+agent-harness --config configs/experiments.json --process-cleanup-grace-seconds 10
+# Intentionally run alongside earlier launches:
+agent-harness --config configs/experiments.json --skip-process-cleanup
+```
+
+`--skip-process-cleanup` still tracks the new launch, so a later default launch can replace all concurrent runs. It is independent of `--skip-sandbox-cleanup`. `--dry-run` reports candidate PIDs in `startup_process_cleanup` without signalling processes or creating process state; `--list` skips process inspection entirely.
+
+Private ownership manifests and the latest cleanup report live in `.agent-harness/processes/` under the harness checkout. This directory must be writable by the invoking user; it is protected from sandbox reset and excluded from workspace change metrics. A startup lock serializes simultaneous launches. Manifests record process start times and boot identity to avoid signalling unrelated processes after PID reuse. Agent and validator environments inherit `AGENT_HARNESS_RUN_ID` and `AGENT_HARNESS_ROOT`; configured environments cannot override those ownership markers. Run metadata records `harness_run_id` and `startup_process_cleanup`, including the active tracking coverage.
+
+On Linux, writable cgroup v2 delegation enables a dedicated cgroup per launch, retaining descendants across daemonization and allowing a final group kill. Without delegation, cleanup uses recorded identities, anchored process groups, live descendants, and inherited ownership markers from `/proc`; detached descendants that clear these markers can escape tracking. macOS uses recorded identities, anchored groups, and live descendants, so already reparented descendants may escape discovery. Cleanup covers local processes, not jobs launched through an external service. On the first upgraded launch, Linux also discovers live older harnesses through an exact harness script path, or a harness module/entry-point launched from this checkout. Already orphaned processes from before ownership tracking cannot be reliably attributed.
+
+## Example Claude command
+
+Configured Claude example is functionally equivalent to:
+
+```bash
+claude-brain -p --model GLM-5.3-Flash --output-format stream-json --verbose \
+  --allowedTools Bash --permission-mode acceptEdits \
+  --effort max --session-id <new-session-uuid> \
+  --debug-file <unique-run-dir>/claude-debug.log \
+  < prompts/FastCaloSym_OpenMP_prompt.txt
+```
+
+`claude_settings: {"ultracode": true}` is passed through `--settings` in the actual run. The runner passes the **prompt file as stdin**, without launching a shell. The configured `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is a client-assumed context override, **not a server setting**, and may be ignored for recognized Claude models. Claude Code does not offer arbitrary sampling-temperature settings; those appear under `unsupported` if requested.
+
+## Parameter mapping
+
+| Generic inference field | Claude Code | Codex | OpenCode |
+|---|---|---|---|
+| `reasoning_effort` | `--effort` | `-c model_reasoning_effort=...` | Agent `reasoningEffort` |
+| `temperature` | Unmapped | Unmapped | Agent `temperature` |
+| `top_p` | Unmapped | Unmapped | Agent `top_p` |
+| `text_verbosity` | Unmapped | `-c model_verbosity` | Agent `textVerbosity` |
+| `reasoning_summary` | Unmapped | `-c model_reasoning_summary` | Agent `reasoningSummary` |
+| `context_window` | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | `-c model_context_window` | `provider.*.models.*.limit.context` |
+| `max_output_tokens` | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | Unmapped | `limit.output` **metadata** |
+| `auto_compact_tokens` | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `model_auto_compact_token_limit` | Unmapped; use `compaction_reserved` |
+| `compaction_reserved` | Unmapped | Unmapped | `compaction.reserved` (v1) |
+| `top_k`, `min_p`, `seed`, penalties | Unmapped | Unmapped | Use `provider_options` with exact adapter keys |
+| `provider_options` (arbitrary dictionary) | Unmapped | Unmapped | Agent-level provider options, verbatim |
+
+**Support levels:** The metadata identifies mappings from your config into a CLI or local agent configuration, **not evidence the backend honored the parameters**. OpenCode's `@ai-sdk/openai-compatible` provider may transform, ignore, or reject options. For independent verification capture outgoing LLM requests at the gateway. The `model_context_window` controls affect client budgeting and cannot change a vLLM server's `max_model_len`.
+
+OpenCode's runtime overrides are supplied via `OPENCODE_CONFIG_CONTENT`, so the runner **does not overwrite** your global or project `opencode.json`. Note OpenCode merges configuration sources; debug the merged config with `opencode debug config`. Runtime agent overrides are v1-style `agent` fields. Change this adapter if you're running an incompatible OpenCode v2 schema.
+
+OpenCode can emit `background_wait` after its final response and then wait indefinitely for a shell command or subagent. The harness limits each continuous background wait to 300 seconds by default. New root-session model or tool activity clears this timer; repeated wait events and child-session output do not. Set `opencode_background_wait_timeout_seconds` in defaults, an agent profile, or an experiment (experiment takes precedence) to change the limit; `0` disables it. On expiry, the harness cancels OpenCode's process group, records `status: "timeout"`, the reason, pending jobs, and the real exit code, and runs configured recovery validation after successful cleanup. Passing recovery validation reports `Conditional Success`; the timeout and nonzero CLI exit are preserved. A final completion marker alone cannot make a cancelled run pass. The overall `timeout_seconds` limit still applies to the agent; validation has its own timeout.
+
+### Independent web search and MCP controls
+
+The supplied `configs/experiments.json` disables native web search and permits configured MCP servers for Claude, Codex, and OpenCode:
+
+```json
+"defaults": {
+  "allow_web_search": false,
+  "allow_mcp_servers": true
+}
+```
+
+`allow_web_search` controls native web-search tools only. `allow_mcp_servers` independently controls MCP connections and tools, including MCP supplied through apps or plugins. With MCP allowed, the harness leaves those integrations available and does not inspect or restrict searches performed by MCP tools.
+
+Both settings accept booleans in defaults, an agent profile, `agent_overrides`, or an experiment. Any `false` wins over `true` for the **same** parameter across these scopes. Omitting a parameter preserves that capability's existing agent configuration. `true` permits the configured capability; it does not enable missing tools, grant native permissions, or configure credentials. The restrictions apply to every initial invocation, provider retry, continuation, and CLI repeat. Generic adapters reject either deny policy because their controls are unknown.
+
+The independent CLI flags add a deny for every selected experiment:
+
+```bash
+agent-harness --config configs/experiments.json --no-web-search
+agent-harness --config configs/experiments.json --no-mcp-servers
+agent-harness --config configs/experiments.json --no-web-search --no-mcp-servers
+```
+
+| Agent | With `allow_web_search:false` | With `allow_mcp_servers:false` |
+| --- | --- | --- |
+| Claude | Deny `WebSearch`; leave MCP configuration and permissions unchanged. | Deny `mcp__*`; use `--strict-mcp-config` with an empty MCP configuration. Deny rules also apply to Claude subagents. |
+| Codex | Apply `web_search="disabled"` and native search feature settings; leave MCP, apps, and plugins unchanged. | Disable app/plugin catalogs and automatic skill MCP installation. A launch guard discovers and explicitly disables every configured MCP server. |
+| OpenCode | Apply `websearch:false`, a deny permission, and search-only hard deny policies. | Apply hard deny policies for MCP servers and external plugins; leave native search settings unchanged. |
+
+The Codex MCP guard runs `codex mcp list --json` with the same environment, working directory, profile, and configuration overrides. Discovery failure stops the launch. It runs only when MCP is denied; an empty `mcp_servers={}` alone does **not** clear inherited servers. OpenCode uses a private `--standalone` server and per-run terminal state when either policy is denied. Both OpenCode restrictions require version 2.2.6+; unknown/older versions stop the launch. Custom commands must declare `opencode_version`.
+
+Conflict validation is independent: configuring MCP servers or app/plugin MCP sources is valid with native search denied, and configuring native search is valid with MCP denied. Explicitly enabling the denied capability causes a configuration error. Dry runs describe the effective restrictions without launching clients or running MCP discovery.
+
+Startup and final summaries report the two capabilities separately:
+
+```text
+Web search: DISABLED (native tools)
+MCP servers: ALLOWED (agent settings apply)
+```
+
+Saved metadata records `allow_web_search` and `allow_mcp_servers` independently when configured. A native search deny adds `web_search_policy` with scope `native_agent_tools`; an MCP deny adds `mcp_policy`. Native search denial no longer implies MCP denial. To retain the earlier behavior of disabling both, explicitly set both parameters to `false`. These tool policies leave shell networking, direct HTTP requests, and URL fetch tools at their normal settings.
+
+`opencode_config` remains available for top-level OpenCode settings in an agent profile or `agent_overrides`. The adapter merges it into `OPENCODE_CONFIG_CONTENT`; explicit harness model and inference settings take precedence. When native search is permitted, unattended search can be configured with `"websearch":{"provider":"random"}` and an allow permission for action `websearch`, as described in [OpenCode's search documentation](https://opencode.ai/docs/websearch/).
+
+## Experiment format
+
+- `defaults`: `cwd`, `results_dir`, `timeout_seconds`, `unsupported_policy` (`warn`, `error`, `ignore`), `env`, `inference`, `requires_env`, `allow_web_search`, `allow_mcp_servers`.
+- `agents`: keyed profiles, each with `kind` (`claude`, `codex`, `opencode`, `generic`), `command` (string parsed by `shlex.split` or argv array), `args` (array), `default_model`, `inference`, `env` and optional adapter fields.
+- `experiments`: ordered list of `name`, `agent`, `prompt_file`; optional `model`, `initial_project_tarball`, `sandbox_dir`, `validation`, `metrics_subdirectories`, `metrics_loc_exclude`, and overrides `cwd`, `timeout_seconds`, `inference`, `env`, `agent_overrides`.
+
+An experiment's `model` can override its agent profile's `default_model`:
+
+```json
+{
+  "name": "fastcalo-claude",
+  "agent": "claude",
+  "model": "GLM-5.3-Flash",
+  "prompt_file": "./configs/prompts/FastCaloSym_OpenMP_prompt.txt"
+}
+```
+
+Model precedence is `--model` > experiment `model` > experiment `agent_overrides.default_model` > selected agent profile `default_model`. Omit experiment `model` to inherit the profile/override value; when provided, it must be a nonempty string. The selected model is used for CLI arguments, terminal configuration summaries, and saved metadata. For OpenCode, an experiment or CLI model without a provider prefix, such as `ripple-65b-preview`, resolves to `brain/ripple-65b-preview`. Explicit provider/model IDs, such as `brain/gemma-4-26b`, are preserved.
+
+For Codex, the resolved `model` / `default_model` value selects a named configuration profile via `codex exec --profile <value>`, including retries and continuations. The harness does not generate `--model` for Codex. Define the matching profile in `~/.codex/config.toml`; it controls the model and other profile settings. If neither field is set, the harness omits `--profile`. Explicit harness inference and `codex_config` values are still passed through `-c` and override profile settings. Remove any manually configured `--profile` argument from agent `args` when using these fields to avoid duplicate profile arguments. Other adapters continue to use their existing model selection behavior.
+
+
+Set `cwd` to the directory where the coding agent should start:
+
+```json
+{
+  "defaults": {
+    "cwd": "~/projects/my-project"
+  }
+}
+```
+
+This is a configuration fragment. You can also set `cwd` in an agent profile or an experiment. Precedence is `--cwd` > experiment `cwd` > experiment `sandbox_dir` > agent `cwd` > defaults `cwd`. If omitted everywhere, the agent starts in the configuration file's directory. The directory must already exist unless sandbox preparation creates it.
+
+CLI overrides: `--cwd DIR` changes the starting directory for selected agents, `--model ID` applies to selected experiments, `--prompt-file PATH` replaces their prompt, and `--set KEY=VALUE` (repeatable) changes inference settings, including `provider_options.someSDKKey`. Scalar values are parsed as JSON where possible; `high` stays a string.
+
+```bash
+agent-harness --config experiments.json --cwd ~/projects/my-project
+```
+
+Relative `results_dir` paths resolve against the `coding_agent_harness` project directory containing the Python package; the default is `coding_agent_harness/results`, regardless of the launch directory or configuration file location. Absolute `results_dir` paths are used directly. Relative `cwd`, `sandbox_dir`, and `initial_project_tarball` paths resolve against the configuration file's directory. Relative `prompt_file` and `continue_prompt_file` paths resolve against the `coding_agent_harness` project directory. `~` and environment variables are expanded. Executables may be found through `PATH`. Secrets are inherited from the shell environment unless explicitly supplied (not recommended).
+
+In agent `args` (including `agent_overrides.args`), explicit paths starting with `/`, `./`, `../`, `~`, or `$` are expanded to absolute paths. Relative argument paths resolve against the `coding_agent_harness` project directory, regardless of the configuration file location. This also supports `--flag=./path`. For example, `"$HOME/.claude/settings.brain.json"` becomes the absolute settings path before launch. Use `./settings.json` for a relative filename; ordinary values such as `Bash`, `acceptEdits`, and `provider/model` remain unchanged.
+
+### Initial project archive
+
+Add these fields to an experiment to restore a project before conversion:
+
+```json
+"initial_project_tarball": "~/FCS-GPU-Cuda.tar",
+"sandbox_dir": "~/CodeExp"
+```
+
+`initial_project_tarball` requires `sandbox_dir`; the source must exist, be a valid tar archive, and be stored outside the sandbox. The harness creates the sandbox if needed, copies and validates the archive in temporary staging outside it, then removes **all existing sandbox contents before extraction**. Cleanup includes unrelated files, hidden entries, directories, and symlinks, including broken links; symlink targets are not followed. The fresh project and an archive copy using the source basename are then installed into the sandbox. Unsafe archive paths and links, filesystem root/home sandboxes, and cleanup that would remove protected harness files, prompts, or results are rejected before deletion. Validation or archive-copy failures preserve existing contents; extraction failures happen after cleanup and do not restore the old contents.
+
+The agent starts in `sandbox_dir` unless an experiment `cwd` or `--cwd` overrides it. For tarball experiments, that override must stay within the sandbox; it may select a project subdirectory created by extraction. `sandbox_dir` can also be used alone to select and create a working directory without copying or deleting a project.
+
+Preparation runs once at the start of each experiment, so continuation attempts keep earlier edits. Each `--repeat` run restores the initial project again. Workspace metrics take their baseline after extraction; initial project files and cleanup do not count as agent edits. Elapsed task time includes preparation. Metadata records the normalized archive/sandbox paths and `project_setup` details. Preparation failures report `launch_error` and prevent the agent from starting.
+
+Pass `--skip-sandbox-cleanup` to reuse an existing `sandbox_dir` and retain its current files and edits:
+
+```bash
+agent-harness --config configs/experiments.json --skip-sandbox-cleanup
+```
+
+This flag skips sandbox cleanup, archive validation, copying, and extraction. The sandbox directory must already exist; the configured initial archive does not need to be available. With `--repeat`, every run uses the evolving sandbox contents. Metadata records `project_setup.skipped: true` and `cleanup_scope: "none"`; `--dry-run` reports the same reuse plan without writes. Experiments without `sandbox_dir` are unaffected. The agent still starts a new session.
+
+`--dry-run` validates and describes preparation, including the existing paths scheduled for full sandbox cleanup, without creating the sandbox, copying files, extracting the archive, or deleting anything. Existing experiments without these fields keep their current behavior.
+
+### Blocking directories for all coding agents
+
+Configure `blocked_paths` in `defaults` to deny all agent profiles access to directories containing prior work:
+
+```json
+{
+  "defaults": {
+    "blocked_paths": ["~/FCS-GPU-Cuda"]
+  }
+}
+```
+
+The supplied `configs/experiments.json` enables this restriction. It covers Claude, Codex, OpenCode, and generic agents, including their local subprocesses, retries, and continuations. You can add directories in an agent profile or experiment, or pass `--block-path DIR` repeatedly. All lists are combined; an empty experiment list does not remove restrictions from defaults. Paths expand `~` and environment variables, resolve relative to the configuration file, and follow symlinks to their targets. Blocked directories must already exist and cannot contain the agent's working directory, prompt, or run output.
+
+This feature requires Linux, enabled user namespaces, and [Bubblewrap](https://github.com/containers/bubblewrap). Install the distribution's `bubblewrap` package to provide `bwrap` on `PATH`; the harness also checks `.tools/bwrap` in the project directory. This workspace has a local Ubuntu build there, with its license and provenance alongside it. When restrictions are configured, a missing backend or failed sandbox launch prevents agent execution; the harness never falls back to an unrestricted launch. Dry runs describe the restricted command without invoking Bubblewrap.
+
+Each agent receives a mount namespace where the blocked directory is covered by an unreadable, read-only empty filesystem. The host directory and its permissions are untouched. Subprocesses inherit that view; a private process namespace prevents reaching the host's original filesystem through another process's `/proc` entries. Other filesystem paths, network access, and GPU devices retain their existing availability.
+
+Restricted OpenCode runs automatically use `--standalone` and a per-run `XDG_STATE_HOME`, so the private server and terminal daemons start inside the same restriction. Continuations retain that run's state directory. Explicit external-server selectors are rejected. OpenCode must support `--standalone` (verified with the installed 2.4.1 release).
+
+The restriction applies to newly launched agent process trees. Harness preparation and independent validation run outside it, and existing agents are unaffected. This masks the configured directory, rather than isolating every source of prior information: copies or hard links elsewhere and tools served by external processes remain separate access paths. Run external tool services inside the same boundary when they can access the protected project.
+
+### Generic adapter
+
+Use `kind: "generic"` and provide `parameter_flags` or `parameter_env` maps. The `model` mapping key and `{model}` command token refer to the selected model, including experiment and CLI overrides to the profile's `default_model`. Optionally place `{model}`, `{temperature}`, `{reasoning_effort}`, `{prompt_file}`, and `{run_dir}` tokens in the `command` array; no shell interpolation occurs. Choose `prompt_transport`: `stdin`, `argument`, `file`, or `none`. No hidden automatic flags are added. To pass a *full command string* like `claude-brain -p --allowedTools "Bash" ...`, set `command` to that string and choose `kind: "generic"` and `prompt_transport: "stdin"`; prefer `kind: "claude"` to get structured output and automatic parameter mapping.
+
+### Continuation attempts
+
+Add these fields to an experiment:
+
+```json
+"continue_prompt_file": "./configs/prompts/continue.txt",
+"successful_marker": "TASK_COMPLETED",
+"max_continue_loops": 3
+```
+
+The initial invocation uses `prompt_file`. Without independent validation, an agent invocation stops the loop if it returns an error (nonzero exit code) or its final response contains the case-sensitive success marker. If it exits with code zero and the marker is missing, subsequent invocations use `continue_prompt_file`, up to three additional times in this example. Tell the agent in your prompts to emit the marker in its final response when finished. For structured adapters, markers in tool output, user messages, and earlier assistant messages do not count. Generic JSON output uses its `result` string; generic plain-text output scans stdout because it has no message boundaries. Marker matching accepts a substring, including a marker wrapped in Markdown.
+
+With `validation` configured, the harness checks every agent invocation that exits successfully. A passing check completes the task even when the marker is missing. A failed check can trigger another continuation even when the agent emitted the marker; the next invocation receives validation diagnostics and log paths alongside the continuation prompt. The same `max_continue_loops` limit bounds these attempts. Both prompt paths resolve against the `coding_agent_harness` project directory; for example, `./configs/prompts/task.txt`. All attempts use the same working directory and retain earlier workspace edits. Agent timeout applies separately to each invocation. Agent launch errors, timeouts, nonzero exits, and interruptions stop the loop. Without continuation settings, execution still runs once.
+
+Claude, Codex, and OpenCode continuations resume the exact session started by the first invocation of the current run. The initial invocation starts fresh; each continuation sends its prompt as a new turn in that conversation, including validation feedback when a check failed. Model, provider, permission, and inference options are preserved.
+
+| Adapter | Initial session identity | Continuation command |
+|---|---|---|
+| Claude | Harness-generated UUID passed with `--session-id` | `claude ... --resume <initial-uuid>`; no new `--session-id` |
+| Codex | Thread ID from the first `thread.started` event | `codex exec ... resume <initial-thread-id> -` |
+| OpenCode | Session ID from the first invocation's event stream | `opencode run ... --session <initial-session-id>` |
+
+Automatic resume is scoped to the current run. New harness program launches, separate experiments, and `--repeat` runs start new sessions and do not select older conversation history. The harness never chooses a latest session or forks an existing one. If a continuation is needed, a missing required initial ID, changed session ID, or failed resume stops the task with an error instead of silently starting a fresh conversation. Generic adapters retain their existing fresh-invocation behavior.
+
+Codex transient provider failures (such as high demand, overload, or rate limits) are retried up to three times independently of `max_continue_loops`. Set `provider_retries` to a nonnegative integer in defaults, the agent, or the experiment (in that precedence order); `0` disables retries. Backoff is approximately 15, 30, and 60 seconds with jitter, capped at 60 seconds. The original invocation and its retries share one `timeout_seconds` budget, including backoff. The project is prepared only once. Retries with tool activity or incomplete activity information resume the recorded session; retries before any recorded tool activity can start a fresh session. A retry requiring resume is skipped if persistence or a valid session ID is unavailable. Explicit manual session selectors disable automatic provider retries.
+
+Retry logs are retained in `retry-1`, `retry-2`, etc. beneath the invocation directory. Metadata records `provider_attempts` and `provider_retry_count` and aggregates their metrics. The CLI displays the final structured provider error when available. Other nonzero exits, launch failures, timeouts, and interruptions are not retried.
+
+Continuation requires persisted sessions. When `max_continue_loops` is positive, conflicting manual resume/session selectors are rejected for all three built-in adapters before sandbox preparation. Claude's `--no-session-persistence`, Codex's `ephemeral: true`, and manually supplied Codex `--ephemeral` are also rejected. Persistence supports the current task's conversation across attempts; it does not cause another run to load that conversation automatically. Claude automatic memory is disabled with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and Codex uses `features.memories=false`.
+
+Continuation logs are stored in `continue-1/`, `continue-2/`, etc. under the run directory. Root metadata includes all attempts, marker detection, and the final parsed output. Every automatically resumed attempt records `resumed_from_session_id` and uses the known initial session ID as `session_id_hint`. A nonzero agent exit reports `nonzero_exit`. Without validation, exhausting attempts without the marker reports `marker_not_found`. With validation, exhausting attempts without a passing check reports `validation_failed`, preserving the agent's own exit code and per-attempt execution status. All three aggregate statuses cause the CLI to exit unsuccessfully.
+
+### Independent validation
+
+An agent's exit code and completion marker report what the agent said or did. Configure an independent command to verify the resulting project:
+
+```json
+"validation": {
+  "command": ["bash", "./validation/check.sh"],
+  "timeout_seconds": 900,
+  "env": {"CHECK_MODE": "full"}
+}
+```
+
+`command` must be a nonempty argv array; no shell is inserted automatically. Explicit relative command paths resolve against the configuration file's directory. Optional `cwd` defaults to the agent's working directory; an explicit relative `cwd` resolves against the configuration file's directory. Optional `env` adds or replaces values inherited from the harness process, separately from agent-only environment overrides. `timeout_seconds` defaults to 900 and must be a positive integer.
+
+The validator runs after each completed agent invocation, including when the completion marker is absent. It also runs once after an agent timeout or nonzero exit, after the agent's process group has been stopped. Cleanup sends SIGTERM followed by SIGKILL for surviving group members, even when the main process has already exited. Only validator exit code zero passes. A nonzero validator exit, missing executable, validator timeout, or validator interruption cannot pass. Agent launch failures, structured agent errors, unsuccessful cleanup, and explicit user interruptions skip recovery validation. `--dry-run` describes validation without executing it or creating logs. The bundled FastCalo configuration uses `configs/validation/fastcalo.sh` to require both CUDA and OpenMP builds and smoke tests.
+
+When recovery validation passes, the task reports `Conditional Success` and stores `task_status: "conditional_success"`. The original agent `status` and `exit_code` remain unchanged, and the harness CLI still exits nonzero. A completion marker is not required and cannot substitute for a fresh independent check. Recovery validation uses its configured `timeout_seconds`, its time is included in total task elapsed time, and it does not trigger further continuations. Failed or unavailable recovery validation leaves the task failed.
+
+For example, a timeout followed by passing recovery validation records these fields in root and per-attempt metadata (other fields omitted):
+
+```json
+{
+  "status": "timeout",
+  "exit_code": 143,
+  "process_cleanup": {"status": "completed"},
+  "task_status": "conditional_success",
+  "task_status_reason": "Independent validation passed after agent timeout",
+  "validation": {
+    "status": "passed",
+    "exit_code": 0,
+    "trigger": "after_agent_timeout"
+  }
+}
+```
+
+For a nonzero agent exit, `validation.trigger` is `after_agent_nonzero_exit`. The trigger is also saved in `validation/metadata.json`. These checks validate the current workspace; old logs cannot establish that fresh recovery validation occurred.
+
+If an old OpenCode run's workspace is unavailable, an explicit retrospective audit can record historical validation evidence separately:
+
+```bash
+python -m agent_harness.retrospective --results-dir results
+python -m agent_harness.retrospective --results-dir results --apply
+```
+
+The first command previews eligible runs without writing files. `--apply` creates a byte-for-byte `metadata.json.before-retrospective` backup and adds `retrospective_assessment` to root metadata, the final embedded attempt, and its separate metadata file when present. Repeating the command leaves already-assessed runs unchanged. Original fields, including `status`, `exit_code`, `task_status`, and `validation`, are preserved.
+
+The audit currently recognizes saved OpenCode shell-tool results invoking the configured `fastcalo.sh`. It requires a completed root-session tool call, the validator's pass message, and an explicitly printed zero validator return code (`VALIDATOR_EXIT=0` or `GRADER RC=0`). A later failed or ambiguous validator invocation invalidates an earlier pass. Assistant claims, completion markers, and output from other sessions do not qualify. Evidence records the log line, tool-call ID, timestamp, session, and SHA-256 digests of the event and stdout file.
+
+An eligible run receives an assessment shaped like this (evidence details omitted):
+
+```json
+"retrospective_assessment": {
+  "schema_version": 1,
+  "task_status": "conditional_success",
+  "basis": "recorded_agent_tool_validation",
+  "reason": "Recorded validator passed during the run; cleanup and post-termination validation were not verified",
+  "fresh_validation_performed": false,
+  "cleanup_verified": false,
+  "post_termination_validation_verified": false
+}
+```
+
+The terminal shows this as a separate `Retrospective assessment: Conditional Success` line, alongside the original task outcome. It covers the workspace at the recorded validation time, does not imply validation of the final workspace, and does not change the strict recovery-success rule or CLI exit code. No workspace is recreated and no validator is executed by the audit.
+
+The FastCalo validator expects the agent to configure `FCS-GPU-Cuda/build_cuda` and `FCS-GPU-Cuda/build_omp`. It uses each build's CMake cache and setup script, enforces the backend selection, rebuilds `runTFCSSimulation`, and runs one event with the available electron sample. OpenMP runs with `OMP_TARGET_OFFLOAD=MANDATORY`; each simulation must exit zero and print a standalone `Test Complete` line. Missing caches, tools, input data, or setup scripts fail validation. Its environment overrides include `FASTCALO_PROJECT_DIR`, `FCS_DATAPATH` (default `$HOME/FastCaloSimInputs`), `FASTCALO_BUILD_JOBS` (default `4`), and `FASTCALO_RUN_TIMEOUT_SECONDS` (default `300`).
+
+Validation output is saved separately under each attempt's `validation/stdout.txt` and `validation/stderr.txt`, with its own metadata. The returned `validation` object records status, exit code, duration, log paths, and the command/environment description with credentials redacted. Root and per-attempt metadata include `task_status`: `passed`, `conditional_success`, `failed`, or `unverified`. Conditional successes also record `task_status_reason`. Validation time is included in the whole-task elapsed time.
+
+Without a validator, a completed agent run is `UNVERIFIED`, including when it emits the completion marker. The existing CLI exit policy remains: a completed run may exit zero, while a missing required marker or an agent error exits unsuccessfully. Independent validation is required for the CLI to report task `SUCCESS`.
+
+### Results
+
+Every real run creates a private directory containing `metadata.json`, `files_changed.json`, `stdout.txt`, `stderr.txt`, and (for Claude with `debug: true`) `claude-debug.log`. Metadata has SHA-256 of the source prompt, exit status, elapsed time, selected agent/model, merged `requested_inference`, explicit `agent_parameters`, forwarded/unmapped mapping, a redacted argv (prompt text omitted), JSON or JSONL event summary, session ID where extractable, task metrics, and directory-level change reports. Each attempt also records `launch_command`, `cwd`, `environment_overrides`, `environment_unset`, and `launch_redacted` from its actual invocation plan after environment merging and session generation. Individual changed-file records are stored in `files_changed.json`. When available, Claude/Codex session transcripts and linked child transcripts are copied into a private `telemetry/` directory. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` overrides are honored.
+
+Before each real run, the terminal prints the experiment name and its configuration, for example:
+
+```text
+fastcalo-claude: starting
+  Agent: claude (kind=claude)
+  Model: GLM-5.3-Flash
+  Inference: {"auto_compact_tokens": 400000, "context_window": 516000, "max_output_tokens": 65539, "reasoning_effort": "max"}
+  Agent parameters: {"args": ["--allowedTools", "Bash", "--permission-mode", "acceptEdits"], "claude_settings": {"ultracode": true}, "debug": true}
+```
+
+The same configuration block appears in the final summary. Inference values follow the defaults, selected agent profile (including `agent_overrides`), and experiment precedence, with CLI `--set` and `--model` overrides applied. Agent parameters show explicitly configured adapter controls such as `claude_settings`, `codex_config`, `opencode_agent`, `variant`, `ephemeral`, and `args`. These are requested configuration values, not verification that the backend honored them.
+
+The final summary also prints the working directory, merged environment overrides, environment variables removed, and complete shell command for each attempt. Multiple attempts have numbered launch blocks; the last command is printed once. Environment values use JSON quoting so multiline values stay on one display line. Inherited shell variables remain implicit, while credentials in displayed overrides and commands are replaced with `<redacted>` and the command is labeled `Command (redacted)`. The command includes shell quoting, the working-directory change, environment assignments and removals, the actual session ID, and prompt input. For argument-based prompts, a Python wrapper reads the prompt file at execution time instead of embedding its contents. Failures and interruptions include any captured launch details; a failure before launch preparation finishes reports an unavailable command. `--dry-run` keeps its parseable JSON output and includes the planned launch fields and `agent_parameters` without a human-readable preamble or filesystem writes.
+
+Set `unsupported_policy: "error"` to refuse experiments that request a parameter the adapter can't map. Even a successfully mapped setting can be ignored by the underlying model; the runner does **not** claim otherwise. If a model exits successfully but stops before fulfilling the task, evaluate output content yourself: exit code `0` is not task success.
+
+### Task metrics
+
+The metrics portion of the final CLI output includes elapsed time, calls, tokens, and net workspace changes, for example:
+
+```text
+fastcalo-claude: completed (exit=0, 123.4s) -> .../results/...
+  Agent execution: completed (exit=0)
+  Completion marker: FOUND (agent-reported)
+  Validation: PASSED (exit=0)
+  Task status: SUCCESS (independent validation passed)
+  Report timestamp: 2026-11-25 12:00:00-05:00
+  Elapsed time: 123.400 seconds (00:02:03.400)
+  run_dir: .../results/...
+  Calls: LLM=44, tools=51, subagents=0
+  Tool calls: 51 total; 30 Bash, 12 Read, 6 Edit, 3 Write
+  Tokens: input=1,486,533, output=10,331, cache read=1,374,208, cache write=0
+  Changes: text lines added=23, removed=4; all files modified=3, deleted=0, created=2
+  Text files: created=1, modified=3, deleted=0
+  LOC: UTF-8 text only; excluded files=1 (binary=1); unmeasured files=0
+  Changes [FastCaloSimAnalyzer] (FCS-GPU-Cuda/FastCaloSimAnalyzer):
+    Text lines: added=20, removed=4
+    All files: created=1, modified=2, deleted=0
+    Text files: created=1, modified=2, deleted=0
+    LOC: UTF-8 text only; excluded files=0; unmeasured files=0
+```
+
+The final summary separates agent execution, the agent-reported completion marker, independent validation, and task outcome. `SUCCESS` requires a completed agent invocation and passing independent validation. `Conditional Success` requires passing recovery validation after an agent timeout or nonzero exit; its CLI exit remains nonzero, and a `Validation trigger` line identifies the recovery check. Completed runs without validation print `UNVERIFIED`; remaining agent or validation failures print `FAILURE` with the reason. A completion marker alone never establishes task success. The `Agent execution` line shows the last invocation's own status and exit code, including when the aggregate status is `validation_failed`.
+
+The final elapsed-time line covers the whole task, including all continuation attempts, and displays seconds alongside `HH:MM:SS.mmm`.
+
+The `Report timestamp` line shows when the final terminal summary was generated, using the system's local timezone with an explicit UTC offset. The `run_dir` line prints the result directory recorded in `metadata.json`, containing the saved metrics, logs, and file-change report.
+
+The final output prints one change block per configured `metrics_subdirectories` label, using its `metrics.subdirectories` summary. Each block includes the directory path, added/removed text lines, and separate created/modified/deleted counts for all files and UTF-8 text files. Values retain their own `(partial)` or `unknown` coverage independently of the overall sandbox totals.
+
+The returned task result and root `metadata.json` contain a `metrics` object:
+
+| Field | Meaning |
+|---|---|
+| `duration_seconds` | Total elapsed task time in seconds (a floating-point value), matching top-level `duration_seconds` |
+| `llm_calls` | Distinct logical model requests when dispatch instrumentation is available; otherwise recorded request/response counts with adapter-specific coverage |
+| `llm_requests_started`, `llm_responses_completed`, `transport_attempts` | Instrumented logical dispatches, completed responses, and individual transport attempts (including retries) |
+| `tool_calls` | Distinct tool invocation IDs, deduplicated across lifecycle events |
+| `tool_calls_by_type` | Counts by tool name (such as `Bash`, `Read`, or `Edit`), using the same deduplicated invocations as `tool_calls` |
+| `subagents` | Distinct observed child agent/session identities, excluding the root |
+| `input_tokens` | Input processed, including cache reads/writes |
+| `output_tokens` | Recorded model output, including reasoning where identifiable |
+| `cache_read_input_tokens`, `cache_creation_input_tokens` | Cache components already included in `input_tokens` |
+| `lines_added`, `lines_removed` | Net changed UTF-8 text lines in the sandbox/workspace, including comments and blank lines |
+| `files_modified`, `files_deleted`, `files_created` | Net counts of distinct paths in the sandbox/workspace |
+| `text_files_modified`, `text_files_deleted`, `text_files_created` | Changed paths with regular UTF-8 text content before or after the task; a subset of the all-file counts |
+| `loc_scope` | `utf8_text_only`: added/removed line totals measure UTF-8 text |
+| `loc_excluded_files`, `loc_excluded_by_reason` | Changed files intentionally outside LOC scope, with counts by `binary`, `non_utf8`, `symlink`, or `pattern` |
+| `loc_unmeasured_files` | Recorded changes whose text-line counts could not be measured; these keep LOC coverage partial |
+
+Each field has a matching `metrics.coverage` entry: `complete`, `partial`, or `unavailable`. Unknown values are JSON `null` and print as `unknown`; recorded lower bounds print with `(partial)`. `sources` identifies the logs used, `metric_sources` identifies the selected source per metric, and `coverage_reasons` explains each incomplete metric. `notes` supplies additional context. Input, output, and cache coverage are independent: an output mismatch does not invalidate independently verified input usage. For example:
+
+```bash
+jq '.metrics' results/<run-directory>/metadata.json
+```
+
+The terminal prints tool-call types in descending count order, with alphabetical ordering for ties. Counts sum across continuation attempts. Repeated stream records and transcript/stdout copies of the same invocation count once. Missing tool names appear as `unknown`; missing names or attempts with unavailable type data mark the breakdown partial. A known zero count has an empty object, while unavailable type data is `null`. Historical metadata without a breakdown omits that terminal row.
+
+Text-file counts also appear in `metrics.subdirectories.<label>`, workspace summaries, and directory rows. They include text files with only permission changes and oversized text whose lines cannot be measured. Text/non-text conversions count once as a modified text path, retaining the known text-line additions or removals. Configured LOC exclusions affect lines only; UTF-8 files matching those patterns still count as text files. Each new per-file change records this classification as `is_text`. Historical reports without text-file counts display `unknown` for those fields.
+
+The task's top-level `workspace_changes` object explains the file/line totals by directory. `root` is the absolute `sandbox_dir` when configured, otherwise the agent's `cwd`. `overall` contains the five file/line totals, their `coverage`, and a sorted `directories` array. Each directory entry records its path relative to `root`, `files_created`, `files_modified`, `files_deleted`, `lines_added`, `lines_removed`, and `coverage`. Entries count files directly inside that directory, rather than recursively repeating them in every ancestor; summing the entries reproduces the scope totals. Files directly under the reporting root use directory path `.`. An unavailable snapshot has `directories: null`, while a measured scope with no changes has `directories: []`.
+
+`workspace_changes.files_changed_file` points to the sibling `files_changed.json` file. If writing the artifact fails, the field is `null` and notes record the collection error. That artifact retains the complete `workspace_changes` report with `overall.files` and each configured subdirectory's `files` array, plus notes and reconstruction provenance when present. Each individual file records its relative path, `change` (`created`, `modified`, or `deleted`), `lines_added`, `lines_removed`, `line_coverage`, and file `kind`. Intentionally omitted content has `line_coverage: "excluded"`, `loc_exclusion_reason`, and inapplicable line counts `null`. Known text additions/removals are retained when a file changes between text and non-text. Oversized/unreadable text remains `unavailable`; mode-only changes have zero changed lines. Unknown file lists are `null`, and measured scopes with no changes have empty lists.
+
+LOC coverage is complete when all in-scope text changes were measured, even if binaries, non-UTF-8 files, or symlinks changed. Those changes still count toward the file totals and appear individually in `files_changed.json`; their exclusion counts also appear in overall, subdirectory, and directory summaries. Oversized text (over 8 MiB), unreadable data, or incomplete enumeration still makes coverage partial. Missing capture data is reflected in coverage/notes even when no per-file record could be retained.
+
+Optionally exclude generated text, logs, or probes from LOC using experiment-level glob patterns:
+
+```json
+"metrics_loc_exclude": [
+  ".work/**",
+  "**/build-cuda/**",
+  "**/build-omp/**",
+  "**/*.log"
+]
+```
+
+Patterns apply relative to the reporting root and affect only LOC; all changed-file counts and file records remain available. Slash-containing patterns are anchored at that root; basename patterns such as `*.log` match any path component, `*`/`?` match within a component, and `**` matches zero or more components. Matching directories excludes their descendants from LOC. Absolute paths and `..` components are rejected before project cleanup. The default is `[]`, also shown in `configs/experiments.json`. Applied patterns are recorded in `metrics_loc_exclude` and `workspace_changes.loc_exclude_patterns`. These rules apply to new runs; historical reports retain their original definitions. Timeout-related LLM/token coverage is independent of LOC exclusions.
+
+Configure additional directory reports per experiment:
+
+```json
+"metrics_subdirectories": {
+  "FastCaloSimAnalyzer": "FCS-GPU-Cuda/FastCaloSimAnalyzer"
+}
+```
+
+These paths resolve relative to the sandbox/workspace root and must remain inside it. Reports appear in `workspace_changes.subdirectories` under the configured names, with `paths`, totals, coverage, and directory summaries; their individual file details appear under the same names in `files_changed.json`. They match exact directory boundaries, so sibling `build-cuda`/`build-omp` trees do not contribute to the `FastCaloSimAnalyzer` report. Generated files located inside a selected subtree still count. Subdirectory coverage is computed independently: binary build outputs elsewhere do not make source-subtree line counts partial. The supplied `configs/experiments.json` enables this source-subtree report.
+
+Each configured directory also has a compact summary in `metrics.subdirectories.<label>`. For example, `metrics.subdirectories.FastCaloSimAnalyzer` includes `paths`, `files_created`, `files_modified`, `files_deleted`, `lines_added`, `lines_removed`, `coverage`, and the LOC scope/exclusion/unmeasured fields. Historical reconstructed reports retain `historical_detail_coverage` when present. These metric summaries contain neither file nor directory lists. Full per-file lists are in `files_changed.json`; line replacements count as removals and additions.
+
+```bash
+jq '.workspace_changes.overall.directories' results/<run-directory>/metadata.json
+jq '.workspace_changes.subdirectories.FastCaloSimAnalyzer.directories' results/<run-directory>/metadata.json
+jq '.metrics.subdirectories.FastCaloSimAnalyzer' results/<run-directory>/metadata.json
+jq '.overall.files' results/<run-directory>/files_changed.json
+jq '.subdirectories.FastCaloSimAnalyzer.files' results/<run-directory>/files_changed.json
+```
+
+`metrics.duration_seconds` measures wall-clock time across all continuation attempts, including project preparation, workspace snapshots, and metric collection, rather than summing attempt durations. Its coverage is `complete` even for failed, timed-out, or interrupted tasks: it records elapsed time until the task stops. Dry runs do not record this metric.
+
+Claude uses streaming JSON and generates a session UUID unless a session selector is configured. For a fresh harness-owned session, token accounting uses the latest matching result's per-model `modelUsage`, including compaction and subagent usage. Validation is per metric: missing output does not reject valid input, and valid whole-tree totals do not require child transcripts. Input includes fresh input, cache reads, and cache writes; all three must be numeric and cover observed components. Invalid components fall back to recorded responses, preserving known subtotals when other response usage is missing.
+
+Claude accounting is version-aware. A single `claude` executable is probed with `--version` (five-second timeout); custom wrappers can set `claude_version` or `claude_usage_scope` in defaults, agent profiles, or experiments. Supported scopes are `auto`, `invocation`, and `session_cumulative`. Before v2.1.277, resumed result totals are invocation-scoped; newer releases restore cumulative session totals. For automatic continuations, the harness saves `metrics.claude_usage_snapshot` and subtracts its per-model components from the next matching session result. Missing baselines, decreasing counters, model disappearance, resets, or unknown scope never authorize counting earlier history as current usage. The snapshot and selected scope are recorded in metadata. See [Claude's accounting contract](https://code.claude.com/docs/en/agent-sdk/cost-tracking).
+
+Codex uses turn usage from stdout and per-response telemetry from preserved rollouts when available. Comparisons and resume-counter deltas are evaluated per metric, allowing verified input to remain complete when output differs. Response counts retain partial coverage because failed or auxiliary requests may be absent. Generic adapters have no standard call/subagent schema; recognized final usage can still supply tokens. Claude resume checkpoints likewise preserve only new root/child transcript records, excluding prelaunch response/request identities. If no checkpoint exists, resumed Claude metrics use the current stdout stream.
+
+Before an automatic Codex continuation or resumed provider retry, the harness checkpoints the exact root transcript and its linked child transcripts. Each attempt's private `telemetry/checkpoint.json` records file identities, complete-line byte offsets, prefix hashes, previously recorded `(thread_id, response_id)` identities, and the root session's cumulative `total_token_usage` counter when available. After the invocation, the harness preserves only records after those offsets, adding labeled `session_meta` context headers to retain ownership. Existing inactive child transcripts are omitted. New responses are deduplicated by thread and response ID; repeated records for responses present before launch do not count as new calls or tokens. A preexisting partial final line is included in the new capture when completed; a remaining truncated line marks coverage partial.
+
+These attempts record `transcript_scope: "invocation_delta"`, `transcript_checkpoint_file`, and `transcript_file` in metadata. Codex CLI token counters can be cumulative across the whole session: the harness subtracts the checkpoint counter before comparing them with recorded invocation usage. Matching deltas have complete token coverage, with `metrics.codex_cli_token_usage_scope: "session_cumulative_delta"`; invocation-scoped CLI totals can also match directly, with scope `invocation`. Genuine discrepancies retain partial coverage. When per-response usage is missing, matching root-session and CLI cumulative snapshots can still establish the token increment independently of the LLM call count.
+
+If the checkpoint is unavailable, a transcript disappears, or its identity/prefix changes, the harness falls back to current CLI events and records the reason, with `transcript_scope: "cli_only"`. It never counts the full resumed history as current activity. Without a verified resume boundary or current response usage, cumulative CLI tokens remain unavailable for per-invocation aggregation instead of being added again. Token totals continue to use current-invocation usage; cumulative totals from earlier invocations are excluded.
+
+OpenCode displays `LLM steps` using the new `llm_steps` metric: unique finished model steps in the current invocation's root-session CLI stream (`llm_steps_scope: "root_session_cli_stream"`). Its coverage is complete when the process finishes successfully, the stream parses cleanly, step identities support deduplication, and observed starts have matching finishes. Interrupted runs, malformed logs, conflicting duplicate records, and unfinished steps retain partial coverage. Child-session steps are outside this count. The existing `llm_calls` field remains available and partial because the stream can omit failed, retried, or auxiliary provider requests. Hidden child-session usage also keeps combined request/token coverage partial. Continuation attempts sum their recorded steps exactly once.
+
+For OpenCode, normalized `output_tokens` includes reasoning. `reported_output_tokens` and `reasoning_tokens` preserve the two raw OpenCode counters separately, and the CLI prints their breakdown. Before each real invocation, the harness probes a single `opencode` executable with `--version` (five-second limit) and saves `opencode_version` and its source in metadata. Dry runs do not execute this probe. Arbitrary wrapper commands are not probed; set `opencode_version` explicitly for those commands when their telemetry format is known. A failed probe does not prevent execution.
+
+Token normalization defaults to `opencode_output_includes_reasoning: "auto"`. The verified OpenCode **2.4.1** rule adds raw output and reasoning, even without `tokens.total`, matching [its usage conversion](https://github.com/anomalyco/opencode/blob/v2.4.1/packages/core/src/session/usage.ts). Other versions use consistent per-step totals to identify the convention; unknown or inconsistent accounting stays partial. For custom formats, set `opencode_output_includes_reasoning` to `true` when raw output already includes reasoning or `false` when the fields are separate. Both this option and `opencode_version` can be set in defaults, an agent profile (including `agent_overrides`), or an experiment; the experiment takes precedence. The chosen convention and source are recorded in metric notes. All token totals describe recorded activity, not an authoritative billing total.
+
+OpenCode can additionally collect reported usage from an explicitly configured server:
+
+```json
+{
+  "opencode_metrics_url": "http://127.0.0.1:4096",
+  "opencode_metrics_api": "auto"
+}
+```
+
+Set these in defaults, an agent profile, or an experiment. The URL must identify the same server used by the CLI. The collector starts no server and sends only read requests for the exact root session and linked descendants. `auto` tries the projected v2 export API, falling back on HTTP 404 to the older v1 message/children API; `v1` and `v2` can be selected explicitly. Pagination, identity checks, and a collection budget (20 seconds with at most five seconds per network read) prevent unbounded discovery. Optional Basic authentication uses `OPENCODE_SERVER_USERNAME` and `OPENCODE_SERVER_PASSWORD` from the configured environment. Counts-only snapshots are saved privately as `telemetry/opencode-before.json` and `opencode-after.json`. Resumed usage requires a complete matching prelaunch snapshot. Child and compaction usage are included; overlapping CLI totals are replaced rather than added. Missing components, unfinished activity, conflicting records, and rewritten history retain partial coverage. Completeness describes reported session usage, not unreported provider activity or billing.
+
+For exact logical request counts, custom agent/SDK wrappers can enable `"request_telemetry": true`. This supplies fresh `AGENT_HARNESS_REQUEST_LOG` and `AGENT_HARNESS_INVOCATION_ID` environment variables for each invocation. Instrument dispatch for every model call, including auxiliary and child calls, using the installed harness's recorder:
+
+```python
+from agent_harness.request_telemetry import RequestRecorder
+
+recorder = RequestRecorder()
+request_id, attempt_id = recorder.start()
+# Dispatch one provider attempt here. Report actual provider usage when available.
+recorder.usage(request_id, attempt_id, input_tokens=reported_total_input)
+recorder.finish(request_id, attempt_id, responded=True)
+# After every instrumented request and worker has stopped:
+recorder.complete()
+```
+
+For retries, retain `request_id` and call `start(request_id=request_id)` to allocate a new attempt ID; finish failed attempts with `responded=False`. Usage updates are cumulative per attempt and deduplicated. `input_tokens` supplied to the recorder must already include cache input; the optional cache fields are subsets, never added again. Missing usage is unknown, including on failed requests: report zero only when the provider guarantees zero. A completed dispatch ledger can establish exact request counts and input even when final output is missing. It must cover every provider dispatch and emit its completion marker only after all workers finish. Merely enabling the setting on an uninstrumented stock CLI does not make counts complete. Interrupted, malformed, unclosed, or inconsistent captures retain partial coverage. Recorded values are reconciled against agent telemetry and are never silently added to overlapping totals.
+
+The harness snapshots sandbox/workspace contents before the first attempt and compares them after the final attempt. It supports dirty and non-Git directories without changing the working tree or Git index. Git workspaces include tracked and non-ignored untracked files; `.git` and harness result directories are excluded. Renames count as a deletion plus a creation. Symlinks are compared as links without reading their targets. File counts include binary files and paths excluded from LOC. Text-only line totals and separate exclusion counts distinguish intentionally omitted content from genuinely unmeasured text. Changes outside the reporting root are outside the measurement scope. Selecting a nested agent `cwd` does not narrow the report when `sandbox_dir` is configured.
+
+Call/token totals sum the entries in `attempts` exactly once; `subagent_ids`, when available, deduplicates children across attempts. If an attempt has an unknown value, the overall value remains `null` and `known_totals` preserves the known subtotal, including subtotals inside provider-retry aggregates. The terminal displays available subtotals, for example `LLM=≥345 (partial)`, instead of hiding them behind `unknown`. Workspace changes are computed once for the whole task, so reverted edits and transient files do not inflate totals. Completed, nonzero-exit, timeout, launch-error, and interrupted invocations preserve the metrics available when they stop. An interrupted CLI run prints its metrics and exits with code 130. Abruptly killing the harness itself can prevent finalization; dry runs do not capture snapshots or metrics.
+
+### Reproducibility / security
+
+- Each experiment and `--repeat` run starts a fresh CLI agent session unless custom `args` select a resume mode without automatic continuation. Claude, Codex, and OpenCode continuation attempts automatically resume the first invocation's exact session; generic adapters retain their existing fresh-invocation behavior.
+- Experiments with `initial_project_tarball` restore the project once before their first invocation; continuation attempts retain edits. Other experiments **do not reset the working tree**. For independent code-editing trials use a clean Git worktree, disposable container, or restored snapshot per run. Sequential trials in the same cwd can contaminate each other.
+- The harness intentionally does **not** auto-enable permission bypass or unrestricted tool execution. Agent-specific `args` select your desired permission policy.
+- Logs can contain source code, credentials embedded in tool output, and private paths. Local result directories use mode `0700` where possible; `umask 077` is recommended. Raw stdout/stderr are preserved.
+- For OpenCode `run`, the prompt goes in a positional argument because that is its documented interface. The harness rejects prompts larger than 100 KB to avoid common Linux argument-size limits. Claude/Codex read prompts from stdin.
+- Changing `--model` for a wrapper such as `claude-brain` may not override all wrapper/gateway settings. Inspect the outgoing API request to confirm model selection.
+- `--repeat` is sequential to avoid agents editing the same workspace concurrently.
+
+## Check actual CLI support
+
+```bash
+claude-brain --help
+codex exec --help
+opencode run --help
+opencode debug config  # may display credentials, do not share unredacted
+python3 -m unittest discover -s tests -v
+```
+
+## Official references
+
+- Claude Code CLI: https://code.claude.com/docs/en/cli-reference
+- Codex non-interactive: https://developers.openai.com/codex/noninteractive
+- OpenCode CLI: https://opencode.ai/docs/cli/
+- OpenCode agents (temperature, top_p, provider options): https://opencode.ai/docs/agents/
+- OpenCode config precedence: https://opencode.ai/docs/config/
