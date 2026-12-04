@@ -1,0 +1,64 @@
+Convert the CUDA implementation in `FCS-GPU-Cuda` to use **OpenMP target offloading** for NVIDIA GPUs. Make all changes within the `FCS-GPU-Cuda` directory. See cmake_command for the CMake configuration command.
+
+**Build Configuration:**
+- Update `FastCaloSimAnalyzer/FastCaloGpu/src/CMakeLists.txt` so that `-DENABLE_OMPGPU=ON` selects the OpenMP GPU implementation
+- Use Clang 18+ with flags: `-fopenmp -fopenmp-targets=nvptx64-nvidia-cuda --offload-arch=sm_86` (adjust arch for target GPU)
+- Link against `libomptarget` and `libomp` from LLVM OpenMP runtime
+- Ensure `OMP_TARGET_OFFLOAD=mandatory` at runtime
+- *Always use global paths for tool calls, for example, Bash(/home/atif/packages/cmake-4.2.0-rc4-linux-x86_64/bin/cmake .....).
+
+**Implementation Requirements:**
+1. Create new `*_omp.cxx` files mirroring the CUDA kernels: `CaloGpuGeneral_omp.cxx`, `GeoLoadGpu_omp.cxx`, `LoadGpuFuncHist_omp.cxx`, `Rand4Hits_omp.cxx`, `GeoRegion_omp.cxx`, `OmpGpuMemory.cxx`
+2. Use Memory management wrappers: `omp_gpu_malloc`, `omp_gpu_free`, `omp_gpu_memcpy` using `omp_target_alloc`/`omp_target_memcpy`.
+4. **Critical**: In target regions, pass device pointers as **local variables** (extracted on host via `omp_target_memcpy`) — **do not use `map()` clauses for device pointers**; they work without mapping. Only map scalar values.
+
+**Validation Workflow:**
+1. Build CUDA: `cmake -DENABLE_GPU=ON -DENABLE_OMPGPU=OFF ... && make && . x86_64.../setup.sh && runTFCSSimulation --nEvents 1 --seed 42 --debug 1` → confirm "Test Complete".
+2. Build OpenMP: `cmake -DENABLE_GPU=OFF -DENABLE_OMPGPU=ON ... && make && . x86_64.../setup.sh && OMP_TARGET_OFFLOAD=mandatory runTFCSSimulation --nEvents 1 --seed 42 --debug 1` → confirm "Test Complete"
+3. If runtime errors (segfault in target region), fix and retry both
+
+**Environment:** Ubuntu 22.04, Clang 18.1.3, LLVM OpenMP runtime, NVIDIA A6000 (sm_86), CUDA 12.2
+
+End with a final report specifying:
+   - Findings
+   - Files changed
+   - Commands executed
+   - Test results
+   - Remaining limitations
+
+Do not present a preliminary investigation as a completed task.
+If execution is blocked or unfinished, explicitly report that.
+When the whole task is finished successfully (both CUDA and OpenMP builds and tests), conclude output with a code phrase "All Tests Complete".
+
+Use the tools actually exposed by your agent. Use resolved absolute
+executable paths when invoking the toolchain.
+
+**Execution discipline and predictable runtime:**
+1. Establish the authoritative project root "~/CodeExp", build directories,
+   toolchain, and acceptance checks before editing. Work from that
+   project only. Do not inspect other project copies, previous run
+   results, or prior solutions.
+ 
+Dependency discovery and command lifecycle:
+- Never recursively search `/`, all of `/home`, `/usr`, `/opt`,
+  or an entire Spack installation. This applies to find, rg, and
+  equivalent tools.
+- Locate dependencies using cmake_command, existing CMakeCache.txt
+  files, compiler paths, environment setup scripts, and compiler
+  queries such as `clang -print-resource-dir` and
+  `clang -print-search-dirs`.
+- Search only the project or a specific dependency installation
+  prefix identified above. For find, specify a suitable -maxdepth.
+  Piping into head is not a substitute for restricting the search.
+- Bound each discovery command to 30 seconds using the external
+  `timeout` utility with --kill-after=5s. Apply it to the entire
+  pipeline or compound command. Set the tool timeout longer than
+  this limit so the command is terminated before automatic
+  backgrounding can occur.
+- Do not launch discovery commands in the background. If a tool
+  backgrounds one automatically, cancel it before continuing.
+  Do not launch another copy or broaden a timed-out search.
+- Use installed headers, libraries, and focused compile/run probes.
+  Finding LLVM runtime source files is not a prerequisite.
+- Before the final report, ensure every command launched for this
+  task has completed or been cancelled. Leave no pending searches.

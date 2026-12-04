@@ -1,0 +1,50 @@
+Continue the previous FCS-GPU-Cuda task from where you stopped. 
+Complete the remaining analysis, execute the necessary tests, and report the results.
+
+End with a final report specifying:
+   - Findings
+   - Files changed
+   - Commands executed
+   - Test results
+   - Remaining limitations
+
+Do not present a preliminary investigation as a completed task.
+If execution is blocked or unfinished, explicitly report that.
+When the whole task is finished successfully (both CUDA and OpenMP builds and tests), conclude output with a code phrase "All Tests Complete".
+
+Use the tools actually exposed by your agent. Use resolved absolute
+executable paths when invoking the toolchain.
+
+Read the progress file and supplied validation failure first.
+Resume at the first unfinished or failing step. Preserve working code,
+build caches, and established findings unless new evidence invalidates them.
+
+**Execution discipline and predictable runtime:**
+1. Establish the authoritative project root "~/CodeExp", build directories,
+   toolchain, and acceptance checks before editing. Work from that
+   project only. Do not inspect other project copies, previous run
+   results, or prior solutions.
+ 
+Dependency discovery and command lifecycle:
+- Never recursively search `/`, all of `/home`, `/usr`, `/opt`,
+  or an entire Spack installation. This applies to find, rg, and
+  equivalent tools.
+- Locate dependencies using cmake_command, existing CMakeCache.txt
+  files, compiler paths, environment setup scripts, and compiler
+  queries such as `clang -print-resource-dir` and
+  `clang -print-search-dirs`.
+- Search only the project or a specific dependency installation
+  prefix identified above. For find, specify a suitable -maxdepth.
+  Piping into head is not a substitute for restricting the search.
+- Bound each discovery command to 30 seconds using the external
+  `timeout` utility with --kill-after=5s. Apply it to the entire
+  pipeline or compound command. Set the tool timeout longer than
+  this limit so the command is terminated before automatic
+  backgrounding can occur.
+- Do not launch discovery commands in the background. If a tool
+  backgrounds one automatically, cancel it before continuing.
+  Do not launch another copy or broaden a timed-out search.
+- Use installed headers, libraries, and focused compile/run probes.
+  Finding LLVM runtime source files is not a prerequisite.
+- Before the final report, ensure every command launched for this
+  task has completed or been cancelled. Leave no pending searches.
