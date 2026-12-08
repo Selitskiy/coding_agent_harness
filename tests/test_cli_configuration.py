@@ -45,9 +45,13 @@ class CliConfigurationTests(unittest.TestCase):
     def result(self, status="completed"):
         # Startup failures can return before runner preparation has populated
         # agent/model/config fields. The CLI must still report what was chosen.
-        return {"status": status, "exit_code": 0 if status == "completed" else None,
+        result = {"status": status, "exit_code": 0 if status == "completed" else None,
                 "duration_seconds": 1.25, "run_dir": str(self.root / "results" / "run"),
                 "metrics": {"duration_seconds": 1.25}}
+        run_dir = Path(result["run_dir"])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "metadata.json").write_text(json.dumps(result), encoding="utf-8")
+        return result
 
     @staticmethod
     def json_lines(text, label):

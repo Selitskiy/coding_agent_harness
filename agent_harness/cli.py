@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import json
 import math
 import sys
@@ -20,24 +21,25 @@ from .config import load_config
 from .processes import ProcessCleanupError, ProcessRun
 from .reporting import configuration_summary
 from .retrospective import ASSESSMENT_BASIS
+from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary
 from .runner import (TaskInterrupted, conditional_success_reason, execute, provider_error,
                      recovery_validation_passed)
 
 
-def _print_configuration(result: dict) -> None:
-    print(f"  Agent: {result.get('agent_key', 'unknown')} (kind={result.get('adapter_kind', 'generic')})")
-    print(f"  Model: {result.get('model') or 'default'}")
+def _print_configuration(result: dict, *, file=None) -> None:
+    print(f"  Agent: {result.get('agent_key', 'unknown')} (kind={result.get('adapter_kind', 'generic')})", file=file)
+    print(f"  Model: {result.get('model') or 'default'}", file=file)
     if result.get("allow_web_search") is False:
-        print("  Web search: DISABLED (native tools)")
+        print("  Web search: DISABLED (native tools)", file=file)
     elif result.get("allow_web_search") is True:
-        print("  Web search: ALLOWED (agent settings apply)")
+        print("  Web search: ALLOWED (agent settings apply)", file=file)
     if result.get("allow_mcp_servers") is False:
-        print("  MCP servers: DISABLED")
+        print("  MCP servers: DISABLED", file=file)
     elif result.get("allow_mcp_servers") is True:
-        print("  MCP servers: ALLOWED (agent settings apply)")
-    print("  Inference: " + json.dumps(result.get("requested_inference", {}), ensure_ascii=False, sort_keys=True))
+        print("  MCP servers: ALLOWED (agent settings apply)", file=file)
+    print("  Inference: " + json.dumps(result.get("requested_inference", {}), ensure_ascii=False, sort_keys=True), file=file)
     print("  Agent parameters: " + json.dumps(result.get("agent_parameters", {}), ensure_ascii=False, sort_keys=True),
-          flush=True)
+          flush=True, file=file)
 
 
 def _include_configuration(result: dict, summary: dict) -> None:
@@ -46,24 +48,24 @@ def _include_configuration(result: dict, summary: dict) -> None:
         result.setdefault(key, value)
 
 
-def _print_launches(result: dict) -> None:
+def _print_launches(result: dict, *, file=None) -> None:
     attempts = result.get("attempts") or [result]
     for index, attempt in enumerate(attempts, start=1):
         label = f"Launch (attempt {index})" if len(attempts) > 1 else "Launch"
-        print(f"  {label}:")
-        print(f"    Working directory: {attempt.get('cwd') or 'unavailable'}")
+        print(f"  {label}:", file=file)
+        print(f"    Working directory: {attempt.get('cwd') or 'unavailable'}", file=file)
         if attempt.get("blocked_paths"):
-            print("    Blocked paths: " + json.dumps(attempt["blocked_paths"], ensure_ascii=False))
+            print("    Blocked paths: " + json.dumps(attempt["blocked_paths"], ensure_ascii=False), file=file)
         print("    Environment overrides: " + json.dumps(
-            attempt.get("environment_overrides", {}), ensure_ascii=False, sort_keys=True))
+            attempt.get("environment_overrides", {}), ensure_ascii=False, sort_keys=True), file=file)
         print("    Environment unset: " + json.dumps(
-            sorted(attempt.get("environment_unset", [])), ensure_ascii=False))
+            sorted(attempt.get("environment_unset", [])), ensure_ascii=False), file=file)
         command = attempt.get("launch_command")
         if command:
             redacted = " (redacted)" if attempt.get("launch_redacted") else ""
-            print(f"    Command{redacted}: {command}")
+            print(f"    Command{redacted}: {command}", file=file)
         else:
-            print("    Command: unavailable (launch preparation did not finish)")
+            print("    Command: unavailable (launch preparation did not finish)", file=file)
 
 
 def _elapsed_time(result: dict) -> str:
@@ -125,19 +127,19 @@ def _task_outcome(result: dict) -> tuple[str, str]:
     return "unverified", "no independent validation configured"
 
 
-def _print_task_status(result: dict) -> None:
+def _print_task_status(result: dict, *, file=None) -> None:
     agent = _agent_execution(result)
-    print(f"  Agent execution: {agent.get('status', 'unavailable')} (exit={agent.get('exit_code')})")
+    print(f"  Agent execution: {agent.get('status', 'unavailable')} (exit={agent.get('exit_code')})", file=file)
     error = provider_error(agent)
     if error:
-        print(f"  Provider error: {error}")
+        print(f"  Provider error: {error}", file=file)
     marker = result.get("successful_marker", agent.get("successful_marker"))
     found = result.get("successful_marker_found", agent.get("successful_marker_found"))
     marker_status = ("FOUND" if found else "MISSING") if marker else "NOT CONFIGURED"
-    print(f"  Completion marker: {marker_status} (agent-reported)")
+    print(f"  Completion marker: {marker_status} (agent-reported)", file=file)
     validation = _validation_result(result)
     if validation is None:
-        print("  Validation: NOT CONFIGURED")
+        print("  Validation: NOT CONFIGURED", file=file)
     else:
         status = validation.get("status", "not_run")
         label = {"passed": "PASSED", "failed": "FAILED", "timeout": "TIMEOUT",
@@ -145,40 +147,42 @@ def _print_task_status(result: dict) -> None:
                  "not_run": "NOT RUN"}.get(status, "NOT RUN")
         exit_code = validation.get("exit_code")
         detail = f" (exit={exit_code})" if exit_code is not None else ""
-        print(f"  Validation: {label}{detail}")
+        print(f"  Validation: {label}{detail}", file=file)
         trigger = validation.get("trigger")
         if trigger:
-            print(f"  Validation trigger: {trigger}")
+            print(f"  Validation trigger: {trigger}", file=file)
         for stream in ("stdout", "stderr"):
             if validation.get(f"{stream}_file"):
-                print(f"  Validation {stream}: {validation[f'{stream}_file']}")
+                print(f"  Validation {stream}: {validation[f'{stream}_file']}", file=file)
     outcome, reason = _task_outcome(result)
     label = {"passed": "SUCCESS", "conditional_success": "Conditional Success",
              "failed": "FAILURE", "unverified": "UNVERIFIED"}[outcome]
-    print(f"  Task status: {label} ({reason})")
+    print(f"  Task status: {label} ({reason})", file=file)
     assessment = result.get("retrospective_assessment") or {}
     if (assessment.get("schema_version") == 1 and assessment.get("basis") == ASSESSMENT_BASIS
             and assessment.get("task_status") == "conditional_success"):
         print("  Retrospective assessment: Conditional Success "
-              "(recorded validator passed; cleanup and post-termination validation unverified)")
+              "(recorded validator passed; cleanup and post-termination validation unverified)", file=file)
         evidence = assessment.get("evidence") or {}
-        print(f"  Retrospective evidence: {evidence.get('source')}:{evidence.get('line')}")
+        print(f"  Retrospective evidence: {evidence.get('source')}:{evidence.get('line')}", file=file)
 
 
-def _print_result(name: str, result: dict) -> None:
+def _write_result(name: str, result: dict, *, file=None) -> None:
     print(f"{name}: {result['status']} "
           f"(exit={result['exit_code']}, {result['duration_seconds']}s) "
-          f"-> {result['run_dir']}")
-    _print_task_status(result)
+          f"-> {result['run_dir']}", file=file)
+    _print_task_status(result, file=file)
     if result.get("timeout_reason"):
-        print(f"  Timeout: {result['timeout_reason']}")
-    _print_report_timestamp()
-    print(f"  Elapsed time: {_elapsed_time(result)}")
-    print(f"  run_dir: {result['run_dir']}")
-    _print_configuration(result)
-    _print_launches(result)
+        print(f"  Timeout: {result['timeout_reason']}", file=file)
+    _print_report_timestamp(file=file)
+    print(f"  Elapsed time: {_elapsed_time(result)}", file=file)
+    print(f"  run_dir: {result['run_dir']}", file=file)
+    if result.get("terminal_summary_file"):
+        print(f"  Terminal summary: {result['terminal_summary_file']}", file=file)
+    _print_configuration(result, file=file)
+    _print_launches(result, file=file)
     if result.get("unsupported"):
-        print("  Unmapped parameters:", ", ".join(result["unsupported"]))
+        print("  Unmapped parameters:", ", ".join(result["unsupported"]), file=file)
     metrics = result.get("metrics", {})
 
     def value(key: str, summary: dict | None = None) -> str:
@@ -196,22 +200,22 @@ def _print_result(name: str, result: dict) -> None:
         if summary.get("loc_scope") != "utf8_text_only":
             return
         print(f"{indent}Text files: created={value('text_files_created', summary)}, "
-              f"modified={value('text_files_modified', summary)}, deleted={value('text_files_deleted', summary)}")
+              f"modified={value('text_files_modified', summary)}, deleted={value('text_files_deleted', summary)}", file=file)
         reasons = ", ".join(f"{reason}={count:,}" for reason, count in
                             sorted((summary.get("loc_excluded_by_reason") or {}).items()))
         breakdown = f" ({reasons})" if reasons else ""
         print(f"{indent}LOC: UTF-8 text only; excluded files={value('loc_excluded_files', summary)}{breakdown}; "
-              f"unmeasured files={value('loc_unmeasured_files', summary)}")
+              f"unmeasured files={value('loc_unmeasured_files', summary)}", file=file)
 
     llm_count = (f"LLM steps={value('llm_steps')}"
                  if (result.get("adapter_kind") == "opencode" and "llm_steps" in metrics
                      and metrics.get("coverage", {}).get("llm_calls") != "complete")
                  else f"LLM={value('llm_calls')}")
     print(f"  Calls: {llm_count}, tools={value('tool_calls')}, "
-          f"subagents={value('subagents')}")
+          f"subagents={value('subagents')}", file=file)
     if metrics.get("transport_attempts") is not None:
         print(f"  Provider requests: logical={value('llm_requests_started')}, "
-              f"responses completed={value('llm_responses_completed')}, transport attempts={value('transport_attempts')}")
+              f"responses completed={value('llm_responses_completed')}, transport attempts={value('transport_attempts')}", file=file)
     tool_types = metrics.get("tool_calls_by_type")
     if isinstance(tool_types, dict):
         breakdown = ", ".join(f"{count:,} {name}" for name, count in
@@ -222,32 +226,61 @@ def _print_result(name: str, result: dict) -> None:
             detail = ("; types (partial): " if partial else "; ") + breakdown
         elif partial:
             detail = "; types (partial): none recorded"
-        print(f"  Tool calls: {value('tool_calls')} total{detail}")
+        print(f"  Tool calls: {value('tool_calls')} total{detail}", file=file)
     print(f"  Tokens: input={value('input_tokens')}, output={value('output_tokens')}, "
-          f"cache read={value('cache_read_input_tokens')}, cache write={value('cache_creation_input_tokens')}")
+          f"cache read={value('cache_read_input_tokens')}, cache write={value('cache_creation_input_tokens')}", file=file)
     if metrics.get("reported_output_tokens") is not None or metrics.get("reasoning_tokens") is not None:
         print(f"  OpenCode reported tokens: output={value('reported_output_tokens')}, "
-              f"reasoning={value('reasoning_tokens')}")
+              f"reasoning={value('reasoning_tokens')}", file=file)
     text_scope = metrics.get("loc_scope") == "utf8_text_only"
     line_label = "text lines" if text_scope else "lines"
     file_label = "all files" if text_scope else "files"
     print(f"  Changes: {line_label} added={value('lines_added')}, removed={value('lines_removed')}; "
           f"{file_label} modified={value('files_modified')}, deleted={value('files_deleted')}, "
-          f"created={value('files_created')}")
+          f"created={value('files_created')}", file=file)
     loc_info(metrics)
     for label, summary in metrics.get("subdirectories", {}).items():
         paths = ", ".join(summary.get("paths") or [])
         location = f" ({paths})" if paths else ""
-        print(f"  Changes [{label}]{location}:")
+        print(f"  Changes [{label}]{location}:", file=file)
         text_scope = summary.get("loc_scope") == "utf8_text_only"
         line_label = "Text lines" if text_scope else "Lines"
         file_label = "All files" if text_scope else "Files"
-        print(f"    {line_label}: added={value('lines_added', summary)}, removed={value('lines_removed', summary)}")
+        print(f"    {line_label}: added={value('lines_added', summary)}, removed={value('lines_removed', summary)}", file=file)
         print(f"    {file_label}: created={value('files_created', summary)}, modified={value('files_modified', summary)}, "
-              f"deleted={value('files_deleted', summary)}")
+              f"deleted={value('files_deleted', summary)}", file=file)
         loc_info(summary, "    ")
     for note in metrics.get("notes", []):
-        print(f"  Metrics note: {note}")
+        print(f"  Metrics note: {note}", file=file)
+
+
+def render_result(name: str, result: dict) -> str:
+    """Format one report, including its timestamp, without writing files or stdout."""
+    output = io.StringIO()
+    _write_result(name, result, file=output)
+    return output.getvalue()
+
+
+def _print_result(name: str, result: dict) -> None:
+    sys.stdout.write(render_result(name, result))
+
+
+def _report_result(name: str, result: dict) -> None:
+    run_dir = Path(result["run_dir"])
+    summary_path = run_dir / SUMMARY_FILENAME
+    text = render_result(name, {**result, "terminal_summary_file": str(summary_path)})
+    try:
+        save_summary(run_dir, text)
+    except (OSError, ValueError) as exc:
+        print(f"Unable to save terminal summary at {summary_path}: {exc}", file=sys.stderr)
+    else:
+        try:
+            record_summary_file(result, summary_path)
+        except (OSError, ValueError) as exc:
+            print(f"Terminal summary saved at {summary_path}, but updating metadata failed: {exc}", file=sys.stderr)
+    # Reporting failures must not suppress the original task outcome, and the
+    # file must survive even when a terminal pipe is closed by its reader.
+    sys.stdout.write(text)
 
 
 def main(argv=None) -> int:
@@ -357,10 +390,13 @@ def main(argv=None) -> int:
                     else:
                         if _task_outcome(result)[0] in {"failed", "conditional_success"}:
                             failed += 1
-                        _print_result(experiment["name"], result)
+                        _report_result(experiment["name"], result)
                 except TaskInterrupted as exc:
                     _include_configuration(exc.result, summary)
-                    _print_result(experiment["name"], exc.result)
+                    if args.dry_run:
+                        print(json.dumps(exc.result, indent=2, ensure_ascii=False))
+                    else:
+                        _report_result(experiment["name"], exc.result)
                     return 130
                 except Exception as exc:
                     failed += 1

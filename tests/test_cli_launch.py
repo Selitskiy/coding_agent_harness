@@ -29,9 +29,13 @@ class CliLaunchTests(unittest.TestCase):
         }), encoding="utf-8")
 
     def result(self, status="completed", **extra):
-        return {"status": status, "exit_code": 0 if status == "completed" else None,
+        result = {"status": status, "exit_code": 0 if status == "completed" else None,
                 "duration_seconds": 1.25, "run_dir": str(self.root / "results" / "run"),
                 "metrics": {}, **extra}
+        run_dir = Path(result["run_dir"])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "metadata.json").write_text(json.dumps(result), encoding="utf-8")
+        return result
 
     def launch(self, command="cd /actual/work && actual-agent --session generated-id", **extra):
         return {"cwd": "/actual/work", "launch_command": command,
@@ -135,9 +139,16 @@ class CliLaunchTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count('"args": ["--api-key", "<redacted>"]'), 2)
         self.assertNotIn(credential, output.getvalue())
         self.assertNotIn("private-key-value", output.getvalue())
-        metadata = next((self.root / "results").glob("*/metadata.json")).read_text(encoding="utf-8")
+        metadata_path = next((self.root / "results").glob("*/metadata.json"))
+        metadata = metadata_path.read_text(encoding="utf-8")
         self.assertNotIn(credential, metadata)
         self.assertNotIn("private-key-value", metadata)
+        summary_path = metadata_path.parent / "terminal_summary.txt"
+        summary = summary_path.read_text(encoding="utf-8")
+        self.assertTrue(output.getvalue().endswith(summary))
+        self.assertNotIn(credential, summary)
+        self.assertNotIn("private-key-value", summary)
+        self.assertEqual(json.loads(metadata)["terminal_summary_file"], str(summary_path))
 
     def test_real_dry_run_stays_read_only_json_with_launch_metadata(self):
         output = io.StringIO()

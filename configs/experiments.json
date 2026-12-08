@@ -101,7 +101,7 @@
     {
       "name": "fastcalo-claude",
       "agent": "claude",
-      "model": "ripple-65b-preview-nvfp4",
+      "model": "inkling-2-small",
       "initial_project_tarball": "~/FCS-GPU-Cuda.tar",
       "sandbox_dir": "~/CodeExp",
       "metrics_subdirectories": {

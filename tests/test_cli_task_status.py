@@ -26,9 +26,13 @@ class CliTaskStatusTests(unittest.TestCase):
         }), encoding="utf-8")
 
     def result(self, status="completed", **extra):
-        return {"status": status, "exit_code": 0 if status == "completed" else 1,
+        result = {"status": status, "exit_code": 0 if status == "completed" else 1,
                 "duration_seconds": 1.25, "run_dir": str(self.root / "results" / "run"),
                 "metrics": {}, **extra}
+        run_dir = Path(result["run_dir"])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "metadata.json").write_text(json.dumps(result), encoding="utf-8")
+        return result
 
     def run_result(self, result, *, interrupted=False):
         output = io.StringIO()
