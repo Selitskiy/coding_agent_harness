@@ -4,7 +4,7 @@
     "results_dir": "./results",
     "allow_web_search": false,
     "allow_mcp_servers": true,
-    "blocked_paths": [],
+    "blocked_paths": ["/home/sselitski/coding_agent_harness/results"],
     "timeout_seconds": 28800,
     "unsupported_policy": "warn"
   },
