@@ -31,8 +31,12 @@ class TerminalSummaryTests(unittest.TestCase):
         tracking = patch("agent_harness.cli.ProcessRun")
         self.tracker = tracking.start().return_value
         self.addCleanup(tracking.stop)
-        self.tracker.start.return_value = {"status": "completed", "coverage": "complete"}
+        self.tracker.start.return_value = {
+            "status": "completed", "coverage": "process_groups_and_inherited_environment",
+        }
         self.tracker.preview.return_value = {"status": "preview", "coverage": "complete"}
+        self.cleanup_line = ("Process cleanup: completed (SIGTERM=0, SIGKILL=0; "
+                             "coverage=process_groups_and_inherited_environment)")
 
     def result(self, status="completed"):
         result = {
@@ -62,6 +66,9 @@ class TerminalSummaryTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(errors, "")
         self.assertEqual(output[output.index("task: completed "):], saved)
+        self.assertTrue(output.startswith(self.cleanup_line + "\n"))
+        self.assertIn(f"  {self.cleanup_line}\n", saved)
+        self.assertEqual(saved.count("Process cleanup:"), 1)
         self.assertIn("LLM=≥345 (partial)", saved)
         self.assertIn("Input γ", saved)
         self.assertIn("Command (redacted): agent --api-key '<redacted>'", saved)
@@ -86,7 +93,50 @@ class TerminalSummaryTests(unittest.TestCase):
                 self.assertEqual(errors, "")
                 self.assertEqual(output[output.index(f"task: {status} "):], saved)
                 self.assertIn("Task status: FAILURE", saved)
+                self.assertIn(f"  {self.cleanup_line}\n", saved)
                 self.assertEqual(json.loads(self.metadata.read_text())["status"], status)
+
+    def test_saved_report_uses_actual_signal_counts_and_coverage(self):
+        self.tracker.start.return_value = {
+            "status": "completed", "terminated_pids": [101, 102, 103], "killed_pids": [103],
+            "coverage": "cgroup",
+        }
+        result = self.result()
+        result["process_cleanup"] = {"status": "failed"}
+        code, output, errors = self.run_result(result)
+        saved = (self.run / SUMMARY_FILENAME).read_text(encoding="utf-8")
+        line = "Process cleanup: completed (SIGTERM=3, SIGKILL=1; coverage=cgroup)"
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, "")
+        self.assertTrue(output.startswith(line + "\n"))
+        self.assertIn(f"  {line}\n", saved)
+        self.assertEqual(output[output.index("task: completed "):], saved)
+
+    def test_skipped_cleanup_is_saved_as_skipped(self):
+        self.tracker.start.return_value = {
+            "status": "skipped", "coverage": "process_groups_and_descendants",
+        }
+        output = io.StringIO()
+        with patch("agent_harness.cli.execute", return_value=self.result()), contextlib.redirect_stdout(output):
+            code = main(["--config", str(self.config), "--skip-process-cleanup"])
+        saved = (self.run / SUMMARY_FILENAME).read_text(encoding="utf-8")
+        line = "Process cleanup: skipped (SIGTERM=0, SIGKILL=0; coverage=process_groups_and_descendants)"
+        self.assertEqual(code, 0)
+        self.assertTrue(output.getvalue().startswith(line + "\n"))
+        self.assertIn(f"  {line}\n", saved)
+        self.assertTrue(output.getvalue().endswith(saved))
+
+    def test_interrupted_report_preserves_existing_cleanup_metadata(self):
+        result = self.result("interrupted")
+        result["startup_process_cleanup"] = {
+            "status": "completed", "terminated_pids": [101], "coverage": "cgroup",
+        }
+        code, output, errors = self.run_result(result, interrupted=True)
+        saved = (self.run / SUMMARY_FILENAME).read_text(encoding="utf-8")
+        self.assertEqual(code, 130)
+        self.assertEqual(errors, "")
+        self.assertIn("  Process cleanup: completed (SIGTERM=1, SIGKILL=0; coverage=cgroup)\n", saved)
+        self.assertEqual(output[output.index("task: interrupted "):], saved)
 
     def test_repeats_get_separate_reports(self):
         first = self.result()
@@ -103,6 +153,7 @@ class TerminalSummaryTests(unittest.TestCase):
             saved = path.read_text(encoding="utf-8")
             self.assertIn(saved, output.getvalue())
             self.assertIn(f"{result['duration_seconds']}s", saved)
+            self.assertIn(f"  {self.cleanup_line}\n", saved)
 
     def test_failed_atomic_replacement_keeps_previous_file_and_original_failure(self):
         result = self.result("nonzero_exit")
@@ -150,6 +201,7 @@ class TerminalSummaryTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             rendered = render_result("task", result)
         self.assertIn("task: completed", rendered)
+        self.assertNotIn("Process cleanup:", rendered)
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(set(self.root.rglob("*")), before)
 

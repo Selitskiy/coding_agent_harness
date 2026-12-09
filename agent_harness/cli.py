@@ -167,11 +167,20 @@ def _print_task_status(result: dict, *, file=None) -> None:
         print(f"  Retrospective evidence: {evidence.get('source')}:{evidence.get('line')}", file=file)
 
 
+def _format_process_cleanup(cleanup: dict) -> str:
+    count = len(cleanup.get("terminated_pids", []))
+    forced = len(cleanup.get("killed_pids", []))
+    return (f"Process cleanup: {cleanup['status']} "
+            f"(SIGTERM={count}, SIGKILL={forced}; coverage={cleanup.get('coverage', 'unknown')})")
+
+
 def _write_result(name: str, result: dict, *, file=None) -> None:
     print(f"{name}: {result['status']} "
           f"(exit={result['exit_code']}, {result['duration_seconds']}s) "
           f"-> {result['run_dir']}", file=file)
     _print_task_status(result, file=file)
+    if result.get("startup_process_cleanup"):
+        print(f"  {_format_process_cleanup(result['startup_process_cleanup'])}", file=file)
     if result.get("timeout_reason"):
         print(f"  Timeout: {result['timeout_reason']}", file=file)
     _print_report_timestamp(file=file)
@@ -350,10 +359,7 @@ def main(argv=None) -> int:
                 startup_cleanup = processes.preview()
             else:
                 startup_cleanup = processes.start()
-                count = len(startup_cleanup.get("terminated_pids", []))
-                forced = len(startup_cleanup.get("killed_pids", []))
-                print(f"Process cleanup: {startup_cleanup['status']} "
-                      f"(SIGTERM={count}, SIGKILL={forced}; coverage={startup_cleanup['coverage']})", flush=True)
+                print(_format_process_cleanup(startup_cleanup), flush=True)
         for source in matched:
             experiment = copy.deepcopy(source)
             if overrides:
@@ -392,6 +398,8 @@ def main(argv=None) -> int:
                             failed += 1
                         _report_result(experiment["name"], result)
                 except TaskInterrupted as exc:
+                    if startup_cleanup is not None:
+                        exc.result.setdefault("startup_process_cleanup", startup_cleanup)
                     _include_configuration(exc.result, summary)
                     if args.dry_run:
                         print(json.dumps(exc.result, indent=2, ensure_ascii=False))
