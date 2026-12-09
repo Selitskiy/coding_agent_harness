@@ -204,11 +204,24 @@ Configure `blocked_paths` in `defaults` to deny all agent profiles access to dir
 }
 ```
 
-The supplied `configs/experiments.json` enables this restriction. It covers Claude, Codex, OpenCode, and generic agents, including their local subprocesses, retries, and continuations. You can add directories in an agent profile or experiment, or pass `--block-path DIR` repeatedly. All lists are combined; an empty experiment list does not remove restrictions from defaults. Paths expand `~` and environment variables, resolve relative to the configuration file, and follow symlinks to their targets. Blocked directories must already exist and cannot contain the agent's working directory, prompt, or run output.
+This restriction covers Claude, Codex, OpenCode, and generic agents, including their local subprocesses, retries, and continuations. You can add directories in an agent profile or experiment, or pass `--block-path DIR` repeatedly. All lists are combined; an empty experiment list does not remove restrictions from defaults. Paths expand `~` and environment variables, resolve relative to the configuration file, and follow symlinks to their targets. Blocked directories must already exist and cannot contain required working directories, prompts, or run output, except for the configured results root as described below.
+
+To hide previous results while preserving the current run, include the resolved `defaults.results_dir` directory in `blocked_paths`:
+
+```json
+{
+  "defaults": {
+    "results_dir": "./results",
+    "blocked_paths": ["/home/sselitski/coding_agent_harness/results"]
+  }
+}
+```
+
+The agent sees an empty, read-only results parent containing only its current task's writable run directory. Older and concurrent runs remain hidden, including siblings created after launch. Retries and continuations share the same exposed task directory; each experiment/repeat gets its own view. Explicit blocks inside the current run still apply. This exception applies only to the configured results root, not broader blocked parents such as the whole harness checkout. Metadata records the exception as `filesystem_exposed_run_dir`. Dry runs show `<run_dir>` under the results root without creating it; a missing results root is allowed during planning and is created during a real run.
 
 This feature requires Linux, enabled user namespaces, and [Bubblewrap](https://github.com/containers/bubblewrap). Install the distribution's `bubblewrap` package to provide `bwrap` on `PATH`; the harness also checks `.tools/bwrap` in the project directory. This workspace has a local Ubuntu build there, with its license and provenance alongside it. When restrictions are configured, a missing backend or failed sandbox launch prevents agent execution; the harness never falls back to an unrestricted launch. Dry runs describe the restricted command without invoking Bubblewrap.
 
-Each agent receives a mount namespace where the blocked directory is covered by an unreadable, read-only empty filesystem. The host directory and its permissions are untouched. Subprocesses inherit that view; a private process namespace prevents reaching the host's original filesystem through another process's `/proc` entries. Other filesystem paths, network access, and GPU devices retain their existing availability.
+Each agent receives a mount namespace where ordinary blocked directories are covered by unreadable, read-only empty filesystems. A blocked results root uses a readable empty filesystem with only the current run bound back into it. The host directories and their permissions are untouched. Subprocesses inherit that view; a private process namespace prevents reaching the host's original filesystem through another process's `/proc` entries. Other filesystem paths, network access, and GPU devices retain their existing availability.
 
 Restricted OpenCode runs automatically use `--standalone` and a per-run `XDG_STATE_HOME`, so the private server and terminal daemons start inside the same restriction. Continuations retain that run's state directory. Explicit external-server selectors are rejected. OpenCode must support `--standalone` (verified with the installed 2.4.1 release).
 

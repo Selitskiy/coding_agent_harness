@@ -99,10 +99,14 @@ def derive(config: dict, exp: dict, base: Path, *, check_required_env: bool = Tr
     return agent, inference, cwd, prompt, timeout, policy, userenv
 
 
-def make_run_dir(config: dict, base: Path, name: str) -> Path:
+def _results_root(config: dict) -> Path:
     # Anchor output to the harness project, independently of launch/config location.
     harness_root = Path(__file__).resolve().parent.parent
-    root = resolve_path((config.get("defaults") or {}).get("results_dir", "./results"), harness_root)
+    return resolve_path((config.get("defaults") or {}).get("results_dir", "./results"), harness_root)
+
+
+def make_run_dir(config: dict, base: Path, name: str) -> Path:
+    root = _results_root(config)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
     folder = root / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{safe_name}-{uuid4().hex[:8]}"
@@ -156,12 +160,15 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
         plan.env["XDG_STATE_HOME"] = str(exp.get("_restricted_state_dir", run_dir / "agent-state"))
     if plan.unsupported and policy == "error":
         raise ValueError(f"Unsupported settings for {exp['name']}: {plan.unsupported}")
-    paths = blocked_paths(config, exp, agent, base)
+    task_run_dir = Path(exp.get("_task_run_dir", run_dir)).resolve()
+    exposed_run_dir = task_run_dir if task_run_dir.parent == _results_root(config) else None
+    paths = blocked_paths(config, exp, agent, base, exposed_run_dir=exposed_run_dir)
     plan.launch_prefix = restrict_agent(
         plan, paths, cwd=cwd, prompt=prompt, run_dir=run_dir,
         agent_kind=agent.get("kind", "generic"),
         state_dir=Path(exp.get("_restricted_state_dir", run_dir / "agent-state")),
-        environment={**os.environ, **extra_env, **plan.env}, dry_run=dry_run)
+        environment={**os.environ, **extra_env, **plan.env}, dry_run=dry_run,
+        exposed_run_dir=exposed_run_dir)
     report_env = {**os.environ, **extra_env, **plan.env}
     metadata = {
         "run_name": exp["name"], "agent_key": exp["agent"],
@@ -189,6 +196,8 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
     if paths:
         metadata["blocked_paths"] = [str(path) for path in paths]
         metadata["filesystem_restriction"] = "bubblewrap"
+        if exposed_run_dir is not None and exposed_run_dir.parent in paths:
+            metadata["filesystem_exposed_run_dir"] = str(exposed_run_dir)
     if allow_web_search is not None:
         metadata["allow_web_search"] = allow_web_search
         if allow_web_search is False:
@@ -609,6 +618,7 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         return result
 
     run_dir = make_run_dir(config, base, exp["name"])
+    exp["_task_run_dir"] = str(run_dir)
     exp["_restricted_state_dir"] = str(run_dir / "agent-state")
     attempts = []
     continuation_session_id = None
@@ -908,20 +918,19 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                        run_dir: Path | None = None) -> dict:
     if dry_run:
         # Dry run never creates output directories or invokes real agents.
-        import tempfile
-        with tempfile.TemporaryDirectory(prefix="agent-harness-plan-") as d:
-            plan, metadata, _, cwd, prompt, _, _, userenv = prepare(config, exp, base, Path(d), dry_run=True)
-            env, overrides, unset = build_environment(userenv, plan.env)
-            argv = [arg.replace(d, "<run_dir>") for arg in plan.argv]
-            overrides = {name: value.replace(d, "<run_dir>") for name, value in overrides.items()}
-            metadata.update(describe_launch(argv, cwd, prompt, stdin_prompt=plan.stdin_prompt,
-                                           prompt_arg_index=plan.prompt_arg_index, environment=env,
-                                           overrides=overrides, unset=unset))
-            metadata["env_override_names"] = sorted(overrides)
-            metadata["requested_inference"] = redact_configuration(metadata["requested_inference"], env)
-            metadata["agent_parameters"] = redact_configuration(metadata["agent_parameters"], env)
+        planned_run_dir = _results_root(config) / "<run_dir>"
+        planned_exp = dict(exp, _task_run_dir=str(planned_run_dir),
+                           _restricted_state_dir=str(planned_run_dir / "agent-state"))
+        plan, metadata, _, cwd, prompt, _, _, userenv = prepare(
+            config, planned_exp, base, planned_run_dir, dry_run=True)
+        env, overrides, unset = build_environment(userenv, plan.env)
+        metadata.update(describe_launch(plan.argv, cwd, prompt, stdin_prompt=plan.stdin_prompt,
+                                       prompt_arg_index=plan.prompt_arg_index, environment=env,
+                                       overrides=overrides, unset=unset))
+        metadata["env_override_names"] = sorted(overrides)
+        metadata["requested_inference"] = redact_configuration(metadata["requested_inference"], env)
+        metadata["agent_parameters"] = redact_configuration(metadata["agent_parameters"], env)
         metadata["run_dir"] = "<created at execution>"
-        metadata["argv_redacted"] = [str(arg).replace(d, "<run_dir>") for arg in metadata["argv_redacted"]]
         return metadata
 
     if run_dir is None:
