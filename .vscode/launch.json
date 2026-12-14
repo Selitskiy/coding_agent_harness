@@ -14,6 +14,102 @@
         "/home/sselitski/CodeExp"
       ],
       "console": "integratedTerminal"
+    },
+    {
+      "name": "Agent state model: train",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "agent_state_model",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "train",
+        "--dataset",
+        "${workspaceFolder}/agent_state_model/artifacts/dataset.pt",
+        "--output",
+        "${workspaceFolder}/agent_state_model/artifacts/vscode-training",
+        "--epochs",
+        "20",
+        "--batch-size",
+        "2",
+        "--hidden-dim",
+        "32",
+        "--cell-type",
+        "gru",
+        "--init-mode",
+        "boundary",
+        "--w-code",
+        "0.1",
+        "--w-result",
+        "0.1",
+        "--device",
+        "cpu"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Agent state model: prepare dataset",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "agent_state_model",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "prepare",
+        "--results-dir",
+        "${workspaceFolder}/results",
+        "--output",
+        "${workspaceFolder}/agent_state_model/artifacts/dataset.pt",
+        "--embedding-dim",
+        "128"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Agent state model: export states",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "agent_state_model",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "export",
+        "--dataset",
+        "${workspaceFolder}/agent_state_model/artifacts/dataset.pt",
+        "--checkpoint",
+        "${workspaceFolder}/agent_state_model/artifacts/vscode-training/model.pt",
+        "--output",
+        "${workspaceFolder}/agent_state_model/artifacts/vscode-states.pt"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Agent state model: visualize trajectories",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "agent_state_model",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "visualize",
+        "--states",
+        "${workspaceFolder}/agent_state_model/artifacts/vscode-states.pt",
+        "--output",
+        "${workspaceFolder}/agent_state_model/artifacts/vscode-trajectories.html",
+        "--max-points",
+        "512"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Agent state model: smoke test",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "agent_state_model",
+      "cwd": "${workspaceFolder}",
+      "args": ["smoke-test"],
+      "console": "integratedTerminal",
+      "justMyCode": true
     }
   ]
 }

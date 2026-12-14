@@ -101,7 +101,7 @@
     {
       "name": "fastcalo-claude",
       "agent": "claude",
-      "model": "inkling-2-small",
+      "model": "muse-spark-open",
       "initial_project_tarball": "~/FCS-GPU-Cuda.tar",
       "sandbox_dir": "~/CodeExp",
       "metrics_subdirectories": {

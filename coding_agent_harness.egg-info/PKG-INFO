@@ -1,0 +1,10 @@
+Metadata-Version: 2.4
+Name: coding-agent-harness
+Version: 0.1.0
+Summary: Run Claude Code, Codex, OpenCode and arbitrary CLIs from declarative JSON experiments
+Requires-Python: >=3.10
+Provides-Extra: state-model
+Requires-Dist: torch>=2.4; extra == "state-model"
+Provides-Extra: state-model-semantic
+Requires-Dist: torch>=2.4; extra == "state-model-semantic"
+Requires-Dist: sentence-transformers>=3; extra == "state-model-semantic"

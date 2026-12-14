@@ -1,0 +1,3 @@
+[console_scripts]
+agent-harness = agent_harness.cli:main
+agent-state-model = agent_state_model.cli:main

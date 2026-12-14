@@ -2,6 +2,11 @@
 
 Configurable, dependency-free Python 3.10+ CLI runner for **Claude Code**, **Codex CLI**, **OpenCode**, and arbitrary other command-line coding agents. Designed for Linux/macOS research and reproducible experiments.
 
+The optional [agent state model](agent_state_model/README.md) trains a shared
+GRU/RNN estimator from saved `results/` trajectories and exports inferred states
+for path comparisons and shared PCA visualizations. It has separate commands and
+optional ML dependencies.
+
 ## Installation and quick start
 
 ```bash

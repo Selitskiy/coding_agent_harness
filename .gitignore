@@ -16,6 +16,7 @@ venv/
 
 # Experimental artifacts
 /results/
+/agent_state_model/artifacts/
 
 # Operating system
 .DS_Store

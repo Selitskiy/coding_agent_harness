@@ -1,0 +1,7 @@
+
+[state-model]
+torch>=2.4
+
+[state-model-semantic]
+torch>=2.4
+sentence-transformers>=3
