@@ -1,14 +1,20 @@
 # Agent state model
 
-Train one shared recurrent estimator on saved coding-agent trajectories, then
-export its hidden states for comparison. This package adapts the supplied
-`agent_state_model_v2.py` and the architecture discussed in
-`Let me say we have the following state.docx`.
+Train one shared GRU/RNN estimator on saved coding-agent trajectories, then
+export its hidden states for comparison and visualization. The workflow is
+**capture → prepare → train → export → visualize**: the harness records evidence,
+and this package computes representations and trains the estimator.
 
-The default input is **`coding_agent_harness/results/`**, the directory this
-harness actually writes. There is no `agent_harness/results/` directory in this
-checkout. Reading these artifacts does not launch agents, execute logged
-commands, rerun validation, or inspect the current experimental code workspace.
+The default input is **`coding_agent_harness/results/`**, written by the harness.
+Preparation reads saved messages, prompts, source snapshots and validation
+captures. It does not launch agents, execute logged commands, rerun validation,
+or substitute the current experimental workspace for historical source.
+
+Start with [representation choices](#choose-representations-and-dependencies),
+[artifact locations](#prepared-data-and-artifacts),
+[reading code boundaries](#read-code-boundary-data), or
+[troubleshooting](#troubleshooting). Configure source/result collection in the
+[harness capture guide](../README.md#durable-source-and-prompt-captures-for-the-state-model).
 
 ## Quick start
 
@@ -18,7 +24,8 @@ Run these commands from `coding_agent_harness`:
 # Install the state-model extra in your selected Python environment.
 python3 -m pip install -e '.[state-model]'
 
-# Prepare supported runs, save fresh text fragments, and create offline embeddings.
+# Defaults: identity aggregation, 128-D message hashing, code-change statistics,
+# and validation-status result features. Source metrics/embeddings are opt-in.
 python3 -m agent_state_model prepare
 
 # Train with full backpropagation through each trajectory.
@@ -34,6 +41,60 @@ to update an existing environment. Omit it only when the project and both
 dependencies are already available in that environment. These dependencies are
 optional for the existing harness; the state-model module's `--help` also works
 without them.
+
+## Choose representations and dependencies
+
+Code and result representations are selected independently during **prepare**:
+
+| Boundary | Selection | Dimensions | Preprocessing | Terminal loss |
+| --- | --- | --- | --- | --- |
+| `C0`/`Cf` | `--code-boundary-source changes` (default) | 5 | Signed log + training-split scaling | Masked MSE |
+| `C0`/`Cf` | [`source-metrics`](#code-metrics-from-preserved-source) | 16 | Signed log + training-split scaling | Masked MSE |
+| `C0`/`Cf` | [`source-embedding`](#code-boundaries-from-source-text-embeddings) | Encoder dimension; hash default 256 | Identity | Squared L2 per observed run |
+| `R0`/`Rf` | `--result-boundary-source status` (default) | 6 | Signed log + training-split scaling | Masked MSE |
+| `R0`/`Rf` | [`fastcalo-cells`](#fastcalo-reference-and-generated-output-result-boundaries) | 94 | Signed log + training-split scaling | Masked MSE |
+
+The two source modes use hash-verified harness captures. Their default
+`--code-initial-source reference` uses the frozen original code as `C0`;
+`segment-start` uses the actual code at the segment's first invocation.
+`state_capture` is disabled when omitted from harness configuration and enabled
+in the supplied FastCalo experiment. Enabling capture does not change the
+preparation defaults shown above. Missing targets remain masked.
+The default `changes`/`status` schemas leave `C0`/`R0` unknown; select source/cell
+modes to populate initial references from the available captured evidence.
+
+**Message and code encoders are independent:**
+
+| Input | Encoder flags | Offline default |
+| --- | --- | --- |
+| Prompt/message observations `m_i` | `--embedding-model`, `--embedding-revision`, `--embedding-dim` | Lowercased token hashing, 128 dimensions |
+| Source text for `C0`/`Cf` | `--code-embedding-model`, `--code-embedding-revision`, `--code-embedding-dim` | Case-sensitive code hashing, 256 dimensions |
+
+Code encoder flags apply to `source-embedding`. Semantic encoders use their native
+dimension; the `*-dim` flags select hash dimensions. Frozen model files are local
+by default; `--allow-download` explicitly permits retrieval.
+
+Install extras in the interpreter used to run the corresponding command:
+
+| Work | Installation |
+| --- | --- |
+| Harness execution and raw capture | `python3 -m pip install -e .` — standard library only |
+| State training, message hashing, offline code embeddings | `python3 -m pip install -e '.[state-model]'` |
+| Static source metrics with the pinned C++/CUDA parser | `python3 -m pip install -e '.[state-model-code]'` |
+| Semantic message or code embeddings | `python3 -m pip install -e '.[state-model-semantic]'` |
+| Interactive/static trajectory visualization | `python3 -m pip install -e '.[state-model-visualization]'` |
+
+Extras can be combined, for example
+`python3 -m pip install -e '.[state-model-code,state-model-semantic,state-model-visualization]'`.
+The parser extra is needed for static metrics; offline code embeddings work with
+the base state-model extra.
+
+Initialization and supervision are chosen later during **train**. Defaults are
+`--cell-type gru --init-mode boundary --w-code 0.1 --w-result 0.1`; positive
+weights contribute only when targets are available. See the
+[12 initialization/supervision configurations](#independent-initial-conditioning-and-terminal-supervision).
+Keep each chosen dataset paired with the checkpoint trained from its schema,
+encoder configuration, scope and reference.
 
 ## Run and debug in VS Code
 
@@ -53,11 +114,12 @@ The workspace's `.vscode/launch.json` provides these independent entries:
   VS Code states export. Install the `state-model-visualization` extra first.
 * **smoke test**: run the supplied draft's synthetic architecture checks.
 
-The training entry writes to `artifacts/vscode-training/`, and export writes
-`artifacts/vscode-states.pt`. Preparation writes the shared `artifacts/dataset.pt`.
+The training entry writes to `agent_state_model/artifacts/vscode-training/`, and
+export writes `agent_state_model/artifacts/vscode-states.pt`. Preparation writes
+the shared `agent_state_model/artifacts/dataset.pt`.
 Use preparation before training when the dataset needs to be created or refreshed;
 use export after a VS Code training run has produced its checkpoint. Visualization
-then writes `artifacts/vscode-trajectories.html` with adjacent CSV/JSON files.
+then writes `agent_state_model/artifacts/vscode-trajectories.html` with adjacent CSV/JSON files.
 Change its output extension to `.png`, `.svg`, or `.pdf` for a static figure.
 
 Edit the training entry's `args` to select `rnn`, initialization, loss weights,
@@ -66,10 +128,28 @@ interpreter. Use **Python: Select Interpreter** to choose an environment where
 the `state-model` extra is installed. Useful breakpoint locations are `train()`
 in `training.py` and `AgentStateModel.forward()` in `model.py`.
 
+To use captured source and cell boundaries, add these arguments to the existing
+**prepare dataset** entry:
+
+```json
+["--code-boundary-source", "source-embedding",
+ "--result-boundary-source", "fastcalo-cells"]
+```
+
+Use `source-metrics` instead for the static features and install its parser extra.
+The shipped launch configuration keeps the default representations until its
+arguments are changed. If preparation writes a different `--output`, update
+`--dataset` in both train and export. Keep export's `--checkpoint` aligned with
+training's output directory and visualization's `--states` aligned with export's
+output. Retrain after changing representations before exporting again.
+
 See the [VS Code Python debugging guide](https://code.visualstudio.com/docs/python/debugging)
 for launch selection and interpreter settings.
 
-Artifacts are written under the Git-ignored `agent_state_model/artifacts/`:
+## Prepared data and artifacts
+
+Artifacts are written under the Git-ignored `agent_state_model/artifacts/` by
+default; each CLI command can select another output path:
 
 | File | Contents |
 | --- | --- |
@@ -78,7 +158,7 @@ Artifacts are written under the Git-ignored `agent_state_model/artifacts/`:
 | `training/model.pt` | Best model and optimizer state, architecture, scaling, split IDs and dataset hash |
 | `training/history.json` | Training and validation losses by epoch |
 | `training/split.json` | Reproducible experiment/session group assignment |
-| `training/metrics.json` | Selected model's losses, untouched test evaluation, message baselines and, in FastCalo cell mode, result-prediction metrics and reference baseline |
+| `training/metrics.json` | Selected model's losses, test evaluation, message baselines, and mode-dependent code/result prediction and copy-initial baselines |
 | `states.pt` | Per-observation hidden states, final states, prediction errors and provenance |
 
 The dataset stores embeddings rather than raw message bodies. Embeddings and
@@ -103,6 +183,70 @@ python3 -m agent_state_model train \
 **terminal losses are disabled for truncated trajectories**, because their final
 code and result belong to a later, unobserved part of the run. Do not use a
 short smoke run to infer research performance.
+
+### Read code boundary data
+
+The harness's source manifests list files and hashes. `prepare` creates the code
+statistics or vectors. These locations are relative to `results/<run>/`:
+
+| Data | Location |
+| --- | --- |
+| Original code reference | `state_capture/references/code/manifest.json` and `files/` |
+| Actual invocation start/end source | `<invocation>/state_capture/start/` and `end/` |
+| Static `C0`/`Cf` features | `message_fragments/<preparation-id>/manifest.json` → `trajectories[].code_boundary.measurements.c0.features` and `.cf.features` |
+| Effective target masks | The same manifest → `trajectories[].boundaries.c0.dataset_mask` and `.cf.dataset_mask` |
+| Aggregate/per-file source embeddings | `message_fragments/<preparation-id>/code_embeddings.pt` |
+
+Omit `<invocation>/` for the first invocation; continuation/retry directories keep
+their harness paths. The preparation summary's `fragment_exports` identifies the
+exact manifest/vector files, so no hardcoded preparation ID is needed.
+
+Read statistics from the dataset summary produced by the source-metrics example:
+
+```python
+import json
+from pathlib import Path
+
+summary = json.loads(Path("agent_state_model/artifacts/source-cells-dataset.json").read_text())
+for exported in summary["fragment_exports"]:
+    manifest = json.loads(Path(exported["manifest_file"]).read_text())
+    for trajectory in manifest["trajectories"]:
+        code = trajectory.get("code_boundary") or {}
+        for key in ("c0", "cf"):
+            measurement = code.get("measurements", {}).get(key, {})
+            mask = trajectory["boundaries"][key]["dataset_mask"]
+            print(trajectory["run_id"], key, measurement.get("features"), "used components:", sum(mask))
+```
+
+Read code embeddings from the source-embedding example. The standalone artifact
+stores vector lists; the dataset's sample `c0`/`cf` fields are tensors:
+
+```python
+import json
+from pathlib import Path
+import torch
+
+summary = json.loads(Path("agent_state_model/artifacts/code-embedding-dataset.json").read_text())
+for exported in summary["fragment_exports"]:
+    data = torch.load(exported["code_embeddings_file"], map_location="cpu", weights_only=True)
+    for trajectory in data["trajectories"]:
+        for key in ("c0", "cf"):
+            boundary = trajectory["boundaries"][key]
+            print(trajectory["run_id"], key, "used components:", sum(boundary["dataset_mask"]))
+            if all(value is not None for value in boundary["embedding"]):
+                aggregate = torch.tensor(boundary["embedding"])
+                print("aggregate:", tuple(aggregate.shape), "norm:", aggregate.norm().item())
+            report = trajectory["code_boundary"]["measurements"].get(key, {})
+            for source in report.get("files", []):
+                vector = torch.tensor(source["embedding"])
+                print(source["path"], tuple(vector.shape), "norm:", vector.norm().item())
+```
+
+Unavailable statistics have missing/null measurements and false masks. Full
+captured endpoint values can remain inspectable even when prefix truncation
+disables their use as dataset targets. Successful preparation retains only the
+newest fragment generation for each processed run; raw source captures remain
+available to recompute another representation. See [fragment retention](#saved-message-fragments).
 
 ## Observations and continuation handling
 
@@ -346,9 +490,9 @@ files. The next successful export removes these older incomplete directories too
 Skipped runs are not cleaned up. Cleanup errors fail preparation instead of being
 silently ignored.
 
-## Embeddings
+## Message embeddings
 
-The default encoder uses deterministic, signed unigram/bigram feature hashing
+The default **message** encoder uses deterministic, signed unigram/bigram feature hashing
 and L2 normalization. It needs no downloads or fitted vocabulary, consumes the
 whole observation, and provides a **lexical pipeline baseline**, not a pretrained
 semantic representation.
@@ -376,6 +520,9 @@ using length-weighted mean pooling, rather than silently discarding the tail.
 Encoder configuration is saved with the dataset and checked during export.
 This optional backend requires its additional dependencies and model files; the
 offline hashing path is sufficient for pipeline tests.
+
+Source-text embeddings have a separate encoder and flag family, described in
+[code boundaries from source-text embeddings](#code-boundaries-from-source-text-embeddings).
 
 ## Initial and terminal boundaries
 
@@ -407,7 +554,7 @@ trainable seed shared across experiments. The three initialization modes are:
 * **`learned`:** one trainable hidden-state vector, expanded across the batch.
   It starts at zero but is optimized with the model; it does not use an
   experiment's `C0` or `R0`.
-* **`boundary`:** a trainable encoder maps the scaled, masked `C0` and `R0`
+* **`boundary`:** a trainable encoder maps the preprocessed, masked `C0` and `R0`
   values and their availability masks to an experiment-specific seed. Missing
   values are replaced by zero after masking, while the masks distinguish an
   unknown feature from an observed zero.
@@ -579,6 +726,11 @@ python3 -m agent_state_model train \
   --dataset agent_state_model/artifacts/source-cells-dataset.pt \
   --output agent_state_model/artifacts/source-cells-training \
   --init-mode boundary --w-code 0.1 --w-result 0.1
+
+python3 -m agent_state_model export \
+  --dataset agent_state_model/artifacts/source-cells-dataset.pt \
+  --checkpoint agent_state_model/artifacts/source-cells-training/model.pt \
+  --output agent_state_model/artifacts/source-cells-states.pt
 ```
 
 Use enough independent runs for the default train/validation/test split. Existing
@@ -803,9 +955,12 @@ python3 -m agent_state_model export \
 
 Use sufficient independent runs for the default train/validation/test split. A
 prefix selected with `--max-exchanges` retains `R0` but disables `Cf` and `Rf`
-supervision, including when a complete terminal capture exists. This mode changes
-only the result vectors; code features keep the existing five change statistics.
-It cannot be combined with `--boundaries`, which replaces the entire boundary
+supervision, including when a complete terminal capture exists. Code and result
+representations are selected independently: `--result-boundary-source` selects
+`R0`/`Rf`, and `--code-boundary-source` selects `C0`/`Cf`. The example above uses
+the default five code-change statistics; it can also be prepared with source
+metrics or source embeddings.
+`fastcalo-cells` cannot be combined with `--boundaries`, which replaces the entire boundary
 schema. `--result-reference` is accepted only with `fastcalo-cells`.
 
 The preparation summary records the mode, ordered IDs, reference hash, feature
@@ -1127,30 +1282,58 @@ explained variance; projected separations can hide differences in discarded
 dimensions. Use the distance panels or `compare` for measurements in the original hidden space. These
 views do not establish semantic equivalence or recovery of true LLM activations.
 
+## Troubleshooting
+
+| Symptom | Explanation and next step |
+| --- | --- |
+| No code statistics in run `metadata.json` | The harness saves source files/hashes. Run `prepare --code-boundary-source source-metrics`, then read its manifest measurements. `metrics.subdirectories` contains change statistics. |
+| Source code embedding is lexical | Hashing is the default source encoder. Install `state-model-semantic` and specify `--code-embedding-model` for a frozen semantic encoder. Message `--embedding-model` is separate. |
+| `C0` describes original code instead of the current session start | Source modes default to `--code-initial-source reference`. Select `segment-start` for the actual start of each segment. |
+| All source boundary components are masked | Inspect sample `metadata.code_boundary.c0_unavailable_reason` / `cf_unavailable_reason` and saved capture status. Missing, incomplete, hash-invalid or failed encodings remain unknown. Today's workspace cannot fill historical gaps. |
+| Some source-metric components are masked | Inspect per-file parser diagnostics in `code_boundary.measurements`. Syntax failures retain independent line measurements but mask incomplete structural totals. |
+| `Cf` and `Rf` are masked despite complete saved output | An explicit `--max-exchanges` prefix disables both terminal targets. Prepare the full trajectory to supervise its endpoint. |
+| `Rf` is masked even though validation passed | Inspect `metadata.result_boundary.rf_unavailable_reason`, the OpenMP capture and `validation.boundary_link`. New captured runs require a coherent source/result association and matching reference/capture hashes. |
+| OpenMP maximum error is partial/unavailable | See the [harness summary rules](../README.md#openmp-numerical-summary). A maximum over matched IDs does not cover missing reference cells; no matched cells gives an undefined error. |
+| Preparation skips a run for a reference mismatch | Select matching code/result references and prepare compatible runs together. For a preserved historical result reference, pass its saved `state_capture/references/result.json` to `--result-reference`. |
+| Export reports incompatible boundaries, embeddings or aggregation | Use a dataset and checkpoint with the same modes, encoder fingerprints, scope, references and aggregation rules. Prepare and retrain after changing them. |
+| Previous fragment/vector export folders disappeared | Successful `prepare` keeps only its newest generation per selected run, including code-vector exports. Raw captured sources remain available; old datasets can contain links to deleted fragment generations. |
+| A semantic model cannot be loaded offline | Supply its local directory/cache and required extra, or explicitly allow retrieval with `--allow-download`. Model/remote-code compatibility requirements still apply. |
+| Too few independent groups for training | Collect more independent runs. For a pipeline smoke test only, set `--validation-fraction 0 --test-fraction 0`; this provides no held-out performance estimate. |
+
 ## Verification
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_agent_state*.py' -v
+python3 -m unittest tests.test_source_capture tests.test_openmp_summary -v
 python3 -m agent_state_model smoke-test
 ```
 
-The synthetic smoke command retains the supplied draft's 78 initialization,
-recurrent-cell, prior, and feedback checks. Additional tests cover real log
-schemas, continuation replay, missing boundaries, causal padding, split
-isolation, train-only scaling, and a train/checkpoint/export round trip.
-Fragment-export tests verify fresh files across repeated preparations and parser
-changes, removal of previous export subfolders, exact encoder-input text, prefix-selection flags, session offsets,
-hashes, provenance and failed-write handling.
-FastCalo result tests cover the 94-component schema, ID alignment, failed sparse
-outputs, invalid-capture masking, reference/capture hashes, moved runs, endpoint
-and provider-retry selection, prefix masks, and GRU/RNN training/export compatibility.
-Visualization tests cover joint PCA geometry, degenerate inputs, sampling/error
-alignment, source references, safe offline HTML, and headless PNG/SVG/PDF output.
-Distance tests cover analytic interpolation, repeated DTW correspondences,
-global-path coverage, original indices after sampling, full-dimensional distance,
-CSV/JSON provenance, and interactive/static rendering. Renderer tests run when
-the visualization extra is installed. JavaScript selection-contract checks also
-run when Node.js is available; they use a DOM/Plotly stub rather than a browser.
+The smoke command covers initialization, recurrent-cell, prior and feedback
+variants. The test suites additionally cover:
+
+* Saved log schemas, all aggregation modes, continuation replay, fresh sessions,
+  captured prompts, and stable experiment/session train/test separation.
+* Source capture timing, retries, failures, atomic publication, hash verification,
+  moved runs, and fresh fragment generations with removal of previous exports.
+* Static source metrics, syntax/encoding failures, empty scopes, numerical masks,
+  and per-file/function measurements.
+* Source embeddings: case/punctuation, complete token chunking, weighted pooling,
+  cache invalidation, per-file artifacts, identity transforms, squared L2 loss,
+  zero-vector cosine handling and encoder compatibility. The semantic test builds
+  a tiny local Transformer and verifies frozen inference without downloading a
+  pretrained model.
+* FastCalo cell-ID alignment, sparse failed outputs, invalid-capture masks,
+  reference/source/result associations, and complete/partial/unavailable OpenMP
+  error summaries in metadata and identical terminal/file output.
+* GRU/RNN training and export, causal padding, prefix target masks, training-only
+  statistical scaling, and preservation of embedding geometry.
+* Joint PCA, progress interpolation, repeated DTW correspondences, source
+  references, CSV/JSON provenance, offline HTML and static rendering.
+
+Optional parser, semantic and rendering tests run when their dependencies are
+installed. JavaScript selection checks require Node.js and use a DOM/Plotly stub.
+This package adapts the original `agent_state_model_v2.py` draft and the
+architecture discussed in `Let me say we have the following state.docx`.
 
 Implementation references:
 [PyTorch model checkpointing](https://docs.pytorch.org/tutorials/beginner/saving_loading_models.html),

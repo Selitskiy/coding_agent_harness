@@ -27,7 +27,58 @@ agent-harness --config experiments.json --only fastcalo-gemma \
 agent-harness --config experiments.json --only fastcalo-gemma --repeat 3
 ```
 
-**Note:** The bundled `examples/experiments.json` refers to `~/CodeExp` and example prompt files inside `examples/prompts`. Run it directly with `--config examples/experiments.json` after updating `cwd`. The user-provided `FastCaloSym_OpenMP_prompt.txt` was not available here; the included file is an illustrative placeholder. Replace it with your full actual prompt. Your global `~/.config/opencode/opencode.json` must already define the BRAIN provider and model; supply `BRAIN_API_KEY` in the process environment. **Do not put secrets into the config.**
+The bundled [examples/experiments.json](examples/experiments.json) contains example
+profiles and prompts under `examples/prompts`. The current FastCalo experiment is
+in [configs/experiments.json](configs/experiments.json), with task prompts under
+[`configs/prompts/`](configs/prompts). Select the configuration explicitly and
+adjust its agent, paths and environment for your machine. For the OpenCode BRAIN
+profile, your global `~/.config/opencode/opencode.json` must define the provider
+and model; supply `BRAIN_API_KEY` through the process environment.
+
+## FastCalo capture and analysis workflow
+
+The supplied FastCalo configuration enables independent CUDA/OpenMP numerical
+validation and [durable source/prompt capture](#durable-source-and-prompt-captures-for-the-state-model).
+Its workspace scope is `FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src`, with
+original code taken from `~/FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src`.
+The build/runtime setup is described in [FastCalo numerical checks](#independent-fastcalo-numerical-checks).
+
+```bash
+python3 -m agent_harness --config configs/experiments.json --only fastcalo-claude --dry-run
+python3 -m agent_harness --config configs/experiments.json --only fastcalo-claude
+```
+
+**Capture → prepare → train → export → visualize** separates experiment execution
+from subsequent analysis:
+
+| Stage | Command owner | Main output |
+| --- | --- | --- |
+| Capture and validate | `agent_harness` | Run metadata, source/prompt snapshots, numerical captures and terminal report |
+| Prepare representations | `agent_state_model prepare` | Message fragments, embeddings, code/result vectors and availability masks |
+| Train | `agent_state_model train` | Shared estimator checkpoint, split and evaluation metrics |
+| Export | `agent_state_model export` | Hidden-state trajectories from one frozen checkpoint |
+| Visualize | `agent_state_model visualize` | Trajectory, error and distance reports |
+
+**The harness captures source files; `prepare` computes their boundary
+representations.** Enabling `state_capture` saves evidence for future preparation.
+It does not select a model representation. For example, prepare saved FastCalo
+runs with offline source-text embeddings and numerical cell-result boundaries:
+
+```bash
+python3 -m pip install -e '.[state-model]'
+python3 -m agent_state_model prepare --run '*fastcalo*' \
+  --code-boundary-source source-embedding \
+  --result-boundary-source fastcalo-cells \
+  --output agent_state_model/artifacts/code-embedding-dataset.pt
+```
+
+The alternative `--code-boundary-source source-metrics` computes 16 static code
+features and needs the `state-model-code` extra. See the state-model guide for
+[representation/dependency choices](agent_state_model/README.md#choose-representations-and-dependencies),
+[complete training/export examples](agent_state_model/README.md#code-boundaries-from-source-text-embeddings),
+and [reading boundary data](agent_state_model/README.md#read-code-boundary-data).
+Preparation uses saved run artifacts; it does not launch coding agents or rerun
+simulation validation.
 
 ## Cleanup of previous harness processes
 
@@ -414,6 +465,8 @@ Manual invocation without the reserved environment variable retains its artifact
 under a fresh `/tmp/fastcalo-validation.<random>/` directory and prints that path.
 No agent-state dataset or historical validation label is rewritten automatically.
 
+#### OpenMP numerical summary
+
 The final terminal report and `terminal_summary.txt` expose the OpenMP backend's
 maximum absolute cell-energy error, tolerance, numerical verdict and
 matched/missing/unexpected cell counts. For example:
@@ -450,10 +503,12 @@ view from their saved numerical reports. Saving a refreshed terminal report also
 adds compact summaries to root metadata while preserving detailed reports and
 task verdicts; agents and simulations do not need to be rerun.
 
-Run the focused checks with:
+#### Validation verification
+
+Run the numerical and reporting checks with:
 
 ```bash
-python3 -m unittest tests.test_fastcalo_numerical tests.test_fastcalo_validation tests.test_validation -v
+python3 -m unittest tests.test_fastcalo_numerical tests.test_fastcalo_validation tests.test_validation tests.test_openmp_summary tests.test_terminal_summary -v
 ```
 
 They cover the exact tolerance boundary, wrong/missing/duplicate cells, invalid
@@ -462,11 +517,47 @@ tests exercise the real observer against host implementations of CUDA/OpenMP cop
 APIs, including asynchronous CUDA copies and premature exits. These tests require
 a host `g++` compiler; they do not replace running the port on GPU hardware.
 
+#### Validation logs and task status
+
 Validation output is saved separately under each attempt's `validation/stdout.txt` and `validation/stderr.txt`, with its own metadata. The returned `validation` object records status, exit code, duration, log paths, and the command/environment description with credentials redacted. Root and per-attempt metadata include `task_status`: `passed`, `conditional_success`, `failed`, or `unverified`. Conditional successes also record `task_status_reason`. Validation time is included in the whole-task elapsed time.
 
 Without a validator, a completed agent run is `UNVERIFIED`, including when it emits the completion marker. The existing CLI exit policy remains: a completed run may exit zero, while a missing required marker or an agent error exits unsuccessfully. Independent validation is required for the CLI to report task `SUCCESS`.
 
 ### Results
+
+#### Where results are saved
+
+Paths below are relative to `results/<run>/`. An `<invocation>/` or `<attempt>/`
+prefix is omitted for the first invocation; later paths can be `continue-1/` or
+`continue-1/retry-1/`. Validation after provider retries belongs to the enclosing
+attempt and explicitly identifies the final retry through its boundary link.
+
+| Need | Artifact or metadata field | Created by |
+| --- | --- | --- |
+| Run outcome and configuration | `metadata.json` | Harness |
+| Final readable report | `terminal_summary.txt` | Harness CLI |
+| Agent stream and diagnostics | `<invocation>/stdout.txt`, `stderr.txt`, optional `telemetry/` | Agent invocation and harness |
+| Delivered prompt | `<invocation>/state_capture/prompt.txt` | State capture |
+| Original code reference (`C0` in reference mode) | `state_capture/references/code/manifest.json` and `files/` | State capture |
+| Actual starting/final code | `<invocation>/state_capture/start/` and `end/` | State capture |
+| Expected cell energies (`R0`) | `state_capture/references/result.json` | State capture |
+| Generated OpenMP energies (`Rf`) | `<attempt>/validation/fastcalo.*/omp-cells.jsonl`, `cells` record | Independent validator |
+| Detailed numerical comparison | `<attempt>/validation/fastcalo-result.json` and backend comparison files | Independent validator |
+| Compact OpenMP maximum error | `metadata.json` → `validation.openmp_numerical_summary.maximum_absolute_error` | Validation/reporting |
+| Per-file change statistics | `files_changed.json` | Workspace comparison |
+| Exact `m_i` text fragments | `message_fragments/<preparation-id>/fragments.jsonl` | `prepare` |
+| Code boundary statistics and masks | `message_fragments/<preparation-id>/manifest.json` → `trajectories[].code_boundary.measurements` and `trajectories[].boundaries` | `prepare --code-boundary-source source-metrics` |
+| Aggregate/per-file code vectors | `message_fragments/<preparation-id>/code_embeddings.pt` | `prepare --code-boundary-source source-embedding` |
+
+Prepared datasets, trained models and exported trajectories live under
+[`agent_state_model/artifacts/`](agent_state_model/README.md#prepared-data-and-artifacts)
+by default. Code-boundary statistics/vectors appear after the relevant preparation
+mode runs; a source manifest alone records files and hashes. The root metadata's
+`metrics.subdirectories` contains **change statistics**, not the 16 absolute code
+features. See [OpenMP numerical summary](#openmp-numerical-summary) for complete,
+partial and unavailable error measurements.
+
+#### Run metadata and terminal reports
 
 Every real run creates a private directory containing `metadata.json`, `files_changed.json`, `stdout.txt`, `stderr.txt`, and (for Claude with `debug: true`) `claude-debug.log`. Metadata has SHA-256 of the source prompt, exit status, elapsed time, selected agent/model, merged `requested_inference`, explicit `agent_parameters`, forwarded/unmapped mapping, a redacted argv (prompt text omitted), JSON or JSONL event summary, session ID where extractable, task metrics, and directory-level change reports. Each attempt also records `launch_command`, `cwd`, `environment_overrides`, `environment_unset`, and `launch_redacted` from its actual invocation plan after environment merging and session generation. Individual changed-file records are stored in `files_changed.json`. When available, Claude/Codex session transcripts and linked child transcripts are copied into a private `telemetry/` directory. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` overrides are honored.
 
@@ -489,6 +580,80 @@ The same configuration block appears in the final summary. Inference values foll
 The final summary also prints the working directory, merged environment overrides, environment variables removed, and complete shell command for each attempt. Multiple attempts have numbered launch blocks; the last command is printed once. Environment values use JSON quoting so multiline values stay on one display line. Inherited shell variables remain implicit, while credentials in displayed overrides and commands are replaced with `<redacted>` and the command is labeled `Command (redacted)`. The command includes shell quoting, the working-directory change, environment assignments and removals, the actual session ID, and prompt input. For argument-based prompts, a Python wrapper reads the prompt file at execution time instead of embedding its contents. Failures and interruptions include any captured launch details; a failure before launch preparation finishes reports an unavailable command. `--dry-run` keeps its parseable JSON output and includes the planned launch fields and `agent_parameters` without a human-readable preamble or filesystem writes.
 
 Set `unsupported_policy: "error"` to refuse experiments that request a parameter the adapter can't map. Even a successfully mapped setting can be ignored by the underlying model; the runner does **not** claim otherwise. If a model exits successfully but stops before fulfilling the task, evaluate output content yourself: exit code `0` is not task success.
+
+### Durable source and prompt captures for the state model
+
+`state_capture` preserves the raw evidence needed by
+[`agent_state_model`](agent_state_model/README.md#code-metrics-from-preserved-source).
+It is disabled when omitted. The supplied FastCalo experiment enables it:
+
+```json
+"state_capture": {
+  "enabled": true,
+  "source_scope": "FastCaloSimAnalyzer",
+  "code_reference_dir": "~/FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src",
+  "result_reference_file": "./validation/fastcalo_reference_seed42.json",
+  "capture_prompts": true
+}
+```
+
+`source_scope` names an existing `metrics_subdirectories` entry, resolved against
+the workspace. The example configuration selects
+`FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src`. Reference paths resolve relative
+to the configuration file and must be outside the mutable workspace.
+`result_reference_file` is optional for tasks without FastCalo result boundaries;
+when supplied it must contain the versioned 46-cell reference. `capture_prompts`
+defaults to true. Configuration errors are checked before project reset. Dry runs
+show `state_capture_plan` and create no captures.
+
+The harness freezes original code/result references once after project setup and
+before launching an agent. It captures the actual workspace source before and
+after **every invocation**, including continuations and provider retries. Agent
+process groups are cleaned up before end captures; an unconfirmed cleanup leaves
+the end unavailable. Nonzero exits, timeouts and interrupted invocations can still
+preserve complete source, independently of validation success.
+
+| Artifact, relative to the run | Contents |
+| --- | --- |
+| `state_capture/references/code/manifest.json` and `files/` | Original code reference and SHA256 manifest |
+| `state_capture/references/result.json` | Frozen expected cell result, when configured |
+| `<invocation>/state_capture/start/` | Actual source before that invocation |
+| `<invocation>/state_capture/end/` | Actual source after process cleanup |
+| `<invocation>/state_capture/prompt.txt` | Delivered stdin/argument prompt, including continuation feedback |
+| `state_capture/index.json` | References, stable invocation IDs, parent links, session IDs, continuation/retry indices and capture errors |
+| `<attempt>/validation/boundary_link.json` | Hash binding between the final invocation's source and validation output |
+
+For the first invocation, omit the `<invocation>/` prefix; later invocations use
+paths such as `continue-1/` or `continue-1/retry-1/`. Validation after provider
+retries stays in the enclosing attempt's `validation/` directory; its link names
+the final retry explicitly. `metadata.state_capture` records the invocation, and
+the root `state_capture_run` records the index/reference pointers.
+
+Source captures include `.c`, `.cc`, `.cpp`, `.cxx`, `.cu`, `.h`, `.hh`, `.hpp`,
+`.hxx` and `.cuh`, recursively. They exclude symlinks, `.git`, `__pycache__`,
+`CMakeFiles`, `build`, `build_*`, `_build` and the results artifact directory.
+`CMakeLists.txt` is outside this source suffix set. File contents, sizes and
+relative paths determine the tree hash; enumeration/read errors, changing source,
+or the 16 MiB/file and 64 MiB/tree limits make that capture unavailable. Complete
+manifests are published after copying and verifying the tree. Capture collection
+errors are recorded separately from task/validation verdicts.
+
+With state capture enabled, validation receives the frozen result reference via
+`AGENT_HARNESS_RESULT_REFERENCE_FILE`; `fastcalo.sh` uses that file. The harness
+verifies the source hash after validator process cleanup. A changed source or
+conflicting result reference produces an unverified boundary association. The
+state model masks the associated `Rf` while retaining the saved code and raw
+validation artifacts. Existing numerical acceptance rules still determine the
+task verdict.
+
+The harness uses only the standard library for capture. Source representations
+are computed later in `agent_state_model prepare`; install its `state-model-code`
+extra to calculate source metrics. The alternative
+[`--code-boundary-source source-embedding`](agent_state_model/README.md#code-boundaries-from-source-text-embeddings)
+encodes saved source text with case-sensitive code hashing or an explicitly chosen
+frozen semantic model. Model training uses the separate `train` command.
+Old runs without saved source leave `C0`/`Cf` masked in both source modes.
+Current workspace contents cannot establish a historical endpoint.
 
 ### Task metrics
 
@@ -577,7 +742,7 @@ Configure additional directory reports per experiment:
 
 ```json
 "metrics_subdirectories": {
-  "FastCaloSimAnalyzer": "FCS-GPU-Cuda/FastCaloSimAnalyzer"
+  "FastCaloSimAnalyzer": "FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src"
 }
 ```
 
@@ -592,80 +757,6 @@ jq '.metrics.subdirectories.FastCaloSimAnalyzer' results/<run-directory>/metadat
 jq '.overall.files' results/<run-directory>/files_changed.json
 jq '.subdirectories.FastCaloSimAnalyzer.files' results/<run-directory>/files_changed.json
 ```
-
-### Durable source and prompt captures for the state model
-
-`state_capture` preserves the raw evidence needed by
-[`agent_state_model`](agent_state_model/README.md#code-metrics-from-preserved-source).
-It is disabled when omitted. The supplied FastCalo experiment enables it:
-
-```json
-"state_capture": {
-  "enabled": true,
-  "source_scope": "FastCaloSimAnalyzer",
-  "code_reference_dir": "~/FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src",
-  "result_reference_file": "./validation/fastcalo_reference_seed42.json",
-  "capture_prompts": true
-}
-```
-
-`source_scope` names an existing `metrics_subdirectories` entry, resolved against
-the workspace. The example configuration selects
-`FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src`. Reference paths resolve relative
-to the configuration file and must be outside the mutable workspace.
-`result_reference_file` is optional for tasks without FastCalo result boundaries;
-when supplied it must contain the versioned 46-cell reference. `capture_prompts`
-defaults to true. Configuration errors are checked before project reset. Dry runs
-show `state_capture_plan` and create no captures.
-
-The harness freezes original code/result references once after project setup and
-before launching an agent. It captures the actual workspace source before and
-after **every invocation**, including continuations and provider retries. Agent
-process groups are cleaned up before end captures; an unconfirmed cleanup leaves
-the end unavailable. Nonzero exits, timeouts and interrupted invocations can still
-preserve complete source, independently of validation success.
-
-| Artifact, relative to the run | Contents |
-| --- | --- |
-| `state_capture/references/code/manifest.json` and `files/` | Original code reference and SHA256 manifest |
-| `state_capture/references/result.json` | Frozen expected cell result, when configured |
-| `<invocation>/state_capture/start/` | Actual source before that invocation |
-| `<invocation>/state_capture/end/` | Actual source after process cleanup |
-| `<invocation>/state_capture/prompt.txt` | Delivered stdin/argument prompt, including continuation feedback |
-| `state_capture/index.json` | References, stable invocation IDs, parent links, session IDs, continuation/retry indices and capture errors |
-| `<attempt>/validation/boundary_link.json` | Hash binding between the final invocation's source and validation output |
-
-For the first invocation, omit the `<invocation>/` prefix; later invocations use
-paths such as `continue-1/` or `continue-1/retry-1/`. Validation after provider
-retries stays in the enclosing attempt's `validation/` directory; its link names
-the final retry explicitly. `metadata.state_capture` records the invocation, and
-the root `state_capture_run` records the index/reference pointers.
-
-Source captures include `.c`, `.cc`, `.cpp`, `.cxx`, `.cu`, `.h`, `.hh`, `.hpp`,
-`.hxx` and `.cuh`, recursively. They exclude symlinks, `.git`, `__pycache__`,
-`CMakeFiles`, `build`, `build_*`, `_build` and the results artifact directory.
-`CMakeLists.txt` is outside this source suffix set. File contents, sizes and
-relative paths determine the tree hash; enumeration/read errors, changing source,
-or the 16 MiB/file and 64 MiB/tree limits make that capture unavailable. Complete
-manifests are published after copying and verifying the tree. Capture collection
-errors are recorded separately from task/validation verdicts.
-
-With state capture enabled, validation receives the frozen result reference via
-`AGENT_HARNESS_RESULT_REFERENCE_FILE`; `fastcalo.sh` uses that file. The harness
-verifies the source hash after validator process cleanup. A changed source or
-conflicting result reference produces an unverified boundary association. The
-state model masks the associated `Rf` while retaining the saved code and raw
-validation artifacts. Existing numerical acceptance rules still determine the
-task verdict.
-
-The harness uses only the standard library for capture. Source representations
-are computed later in `agent_state_model prepare`; install its `state-model-code`
-extra to calculate source metrics. The alternative
-[`--code-boundary-source source-embedding`](agent_state_model/README.md#code-boundaries-from-source-text-embeddings)
-encodes saved source text with case-sensitive code hashing or an explicitly chosen
-frozen semantic model. Model training uses the separate `train` command.
-Old runs without saved source remain unknown
-in that mode. Current workspace contents cannot establish a historical endpoint.
 
 `metrics.duration_seconds` measures wall-clock time across all continuation attempts, including project preparation, workspace snapshots, state capture, and metric collection, rather than summing attempt durations. Its coverage is `complete` even for failed, timed-out, or interrupted tasks: it records elapsed time until the task stops. Dry runs do not record this metric.
 
