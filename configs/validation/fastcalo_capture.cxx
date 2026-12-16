@@ -1,0 +1,153 @@
+// Harness-owned Linux/ELF observer. No reference energies or pass decisions here.
+// Build against the port's POD interface; missing/interposed interfaces fail closed.
+#include "Args.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+
+namespace {
+FILE* output = nullptr;
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+pid_t owner = 0;
+char token[33] = {};
+char backend[8] = {};
+unsigned long calls = 0, returned = 0;
+struct Context {
+  Chain0_Args* args;
+  bool selected;
+  int count = -1;
+  bool count_observed = false;
+};
+thread_local Context* active = nullptr;
+
+[[noreturn]] void fatal(const char* reason) {
+  std::fprintf(stderr, "FastCalo capture failed: %s\n", reason);
+  std::_Exit(86);
+}
+
+template<class F> F next(const char* name) {
+  void* symbol = dlsym(RTLD_NEXT, name);
+  if (!symbol) fatal(name);
+  return reinterpret_cast<F>(symbol);
+}
+
+void finish() {
+  if (getpid() != owner || !output) return;
+  pthread_mutex_lock(&lock);
+  std::fprintf(output, "{\"type\":\"capture_end\",\"token\":\"%s\",\"calls\":%lu,\"returned_calls\":%lu}\n",
+               token, calls, returned);
+  if (std::fclose(output) != 0) fatal("cannot finish capture");
+  output = nullptr;
+  pthread_mutex_unlock(&lock);
+}
+
+__attribute__((constructor)) void start() {
+  const char* path = std::getenv("FASTCALO_CAPTURE_PATH");
+  const char* nonce = std::getenv("FASTCALO_CAPTURE_TOKEN");
+  const char* mode = std::getenv("FASTCALO_CAPTURE_BACKEND");
+  if (!path || !nonce || !mode || std::strlen(nonce) != 32 ||
+      std::strspn(nonce, "0123456789abcdef") != 32 ||
+      (std::strcmp(mode, "cuda") != 0 && std::strcmp(mode, "omp") != 0))
+    fatal("missing or invalid capture configuration");
+  std::strcpy(token, nonce);
+  std::strcpy(backend, mode);
+  owner = getpid();
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) fatal("capture output must be a fresh file");
+  output = fdopen(fd, "w");
+  if (!output) fatal("cannot open capture stream");
+  std::fprintf(output, "{\"type\":\"capture_start\",\"schema_version\":1,\"backend\":\"%s\",\"token\":\"%s\",\"pid\":%ld}\n",
+               backend, token, static_cast<long>(owner));
+  if (std::fflush(output) != 0 || std::atexit(finish) != 0) fatal("cannot initialize capture");
+  // ROOT may launch helper programs. They must not preload another observer.
+  unsetenv("LD_PRELOAD");
+  unsetenv("FASTCALO_CAPTURE_PATH");
+  unsetenv("FASTCALO_CAPTURE_TOKEN");
+  unsetenv("FASTCALO_CAPTURE_BACKEND");
+}
+
+void observe_count(void* dst, const void* src, size_t bytes) {
+  if (getpid() != owner || !active || !active->selected) return;
+  if (src == active->args->hitcells_ct && bytes == sizeof(int)) {
+    std::memcpy(&active->count, dst, sizeof(int));
+    active->count_observed = true;
+  }
+}
+} // namespace
+
+extern "C" int cudaMemcpy(void* dst, const void* src, size_t bytes, int kind) {
+  using F = int (*)(void*, const void*, size_t, int);
+  static F real = next<F>("cudaMemcpy");
+  int status = real(dst, src, bytes, kind);
+  if (status == 0 && (kind == 2 || kind == 4)) observe_count(dst, src, bytes);
+  return status;
+}
+
+extern "C" int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int kind, void* stream) {
+  using F = int (*)(void*, const void*, size_t, int, void*);
+  static F real = next<F>("cudaMemcpyAsync");
+  int status = real(dst, src, bytes, kind, stream);
+  if (status == 0 && active && active->selected && (kind == 2 || kind == 4)) {
+    using Sync = int (*)(void*);
+    static Sync synchronize = next<Sync>("cudaStreamSynchronize");
+    if (synchronize(stream) != 0) fatal("asynchronous copy did not complete");
+    observe_count(dst, src, bytes);
+  }
+  return status;
+}
+
+extern "C" int omp_target_memcpy(void* dst, const void* src, size_t bytes, size_t dst_offset,
+                                  size_t src_offset, int dst_device, int src_device) {
+  using F = int (*)(void*, const void*, size_t, size_t, size_t, int, int);
+  static F real = next<F>("omp_target_memcpy");
+  int status = real(dst, src, bytes, dst_offset, src_offset, dst_device, src_device);
+  if (status == 0 && active && active->selected && src_offset == 0) {
+    using Initial = int (*)();
+    static Initial initial = next<Initial>("omp_get_initial_device");
+    if (dst_device == initial()) observe_count(static_cast<char*>(dst) + dst_offset, src, bytes);
+  }
+  return status;
+}
+
+namespace CaloGpuGeneral {
+void simulate_hits(float energy, int nhits, Chain0_Args& args) {
+  using F = void (*)(float, int, Chain0_Args&);
+  static F real = next<F>("_ZN14CaloGpuGeneral13simulate_hitsEfiR11Chain0_Args");
+  if (getpid() != owner) { real(energy, nhits, args); return; }
+  pthread_mutex_lock(&lock);
+  if (!output) fatal("GPU call after capture finalization");
+  unsigned long index = calls++;
+  pthread_mutex_unlock(&lock);
+  Context context{&args, index == 0};
+  Context* previous = active;
+  active = &context;
+  real(energy, nhits, args);
+  active = previous;
+  pthread_mutex_lock(&lock);
+  ++returned;
+  if (context.selected) {
+    if (!context.count_observed || context.count < 0 || context.count > 1000000 ||
+        static_cast<unsigned>(context.count) > args.maxhitct || !args.hitcells_E_h) {
+      std::fprintf(output, "{\"type\":\"capture_error\",\"reason\":\"missing or invalid device-to-host cell count\"}\n");
+    } else {
+      std::fprintf(output, "{\"type\":\"cells\",\"call_index\":0,\"calo_sample\":%d,\"pdg_id\":%d,\"nhits\":%d,\"count\":%d,\"cells\":[",
+                   args.cs, args.pdgId, nhits, context.count);
+      for (int i = 0; i < context.count; ++i) {
+        const Cell_E& cell = args.hitcells_E_h[i];
+        std::fprintf(output, "%s{\"cell_id\":%llu,\"energy\":", i ? "," : "", static_cast<unsigned long long>(cell.cellid));
+        if (std::isfinite(cell.energy)) std::fprintf(output, "%.9g", static_cast<double>(cell.energy));
+        else std::fprintf(output, "null");
+        std::fprintf(output, "}");
+      }
+      std::fprintf(output, "]}\n");
+    }
+    if (std::fflush(output) != 0) fatal("cannot write cell map");
+  }
+  pthread_mutex_unlock(&lock);
+}
+} // namespace CaloGpuGeneral

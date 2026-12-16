@@ -16,6 +16,8 @@ from urllib.parse import quote
 
 import torch
 
+from .comparison import distance_series
+
 
 def load_trajectories(path: Path, run_ids: list[str] | None = None) -> tuple[dict, list[dict]]:
     data = torch.load(path, map_location="cpu", weights_only=True)
@@ -130,7 +132,10 @@ def _point(row: dict, coordinates: torch.Tensor, index: int, time_axis: str) -> 
             "role": str(reference.get("role", "unknown")),
             "source": str(reference.get("source", "")),
             "line": reference.get("line") if isinstance(reference.get("line"), int) else None,
-            "additional_lines": [v for v in reference.get("additional_lines", []) if isinstance(v, int)]}
+            "additional_lines": [v for v in reference.get("additional_lines", []) if isinstance(v, int)],
+            "aggregation": reference.get("aggregation", ""), "end_reason": reference.get("end_reason", ""),
+            "member_count": len(reference.get("members", [])),
+            "code_changes": reference.get("code_changes", [])}
 
 
 def _source_href(results: Path, group: str, source: str, output: Path) -> str | None:
@@ -175,25 +180,67 @@ def _safe_json(value) -> str:
             .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
 
 
+def _distance_points(rows, projected, distance, time_axis, results, output):
+    """Keep source data for aligned states even when PCA display omits them."""
+    for side, row, projection in zip(("a", "b"), rows, projected):
+        projection["label"] = side.upper() + ": " + projection["label"].partition(": ")[2]
+        present = {p["observation"] for p in projection["points"]}
+        needed = {r[side + suffix] for r in distance["records"] for suffix in ("_lower", "_upper")}
+        extra = {}
+        for index in sorted(needed - present):
+            point = _point(row, projection["coordinates"], index, time_axis)
+            point["source_href"] = _source_href(results, row.get("group_id", row["run_id"]), point["source"], output)
+            extra[str(index)] = point
+        projection["extra_points"] = extra
+
+
+def _distance_payload(distance):
+    if distance is None:
+        return None
+    value = {k: v for k, v in distance.items() if k != "heatmap"}
+    if "heatmap" in distance:
+        heatmap = distance["heatmap"]
+        value["heatmap"] = {"a_indices": heatmap["a_indices"], "b_indices": heatmap["b_indices"],
+                            "costs": heatmap["costs"].tolist()}
+    return value
+
+
 _CLICK_SCRIPT = """
 const graph = document.getElementById('trajectory-plot');
 const data = JSON.parse(document.getElementById('trajectory-data').textContent);
-graph.on('plotly_click', function(event) {
-  const key = event.points[0].customdata;
-  if (!key || key.length !== 2) return;
-  const run = data.runs[key[0]], point = run.points[key[1]];
-  const details = document.getElementById('point-details');
-  details.replaceChildren();
-  function field(name, value) {
-    const item = document.createElement('div');
-    const label = document.createElement('strong');
-    label.textContent = name + ': ';
-    item.append(label, document.createTextNode(String(value)));
-    details.append(item);
+const details = document.getElementById('point-details');
+const distance = data.distance;
+const pairLookup = new Map(), byA = new Map(), byB = new Map();
+if (distance && distance.alignment === 'dtw') distance.records.forEach((r, k) => {
+  pairLookup.set(r.a_lower + ',' + r.b_lower, k);
+  for (const [lookup, index] of [[byA, r.a_lower], [byB, r.b_lower]]) {
+    if (!lookup.has(index)) lookup.set(index, []);
+    lookup.get(index).push(k);
   }
+});
+function field(name, value) {
+  const item = document.createElement('div'), label = document.createElement('strong');
+  label.textContent = name + ': ';
+  item.append(label, document.createTextNode(String(value)));
+  details.append(item);
+}
+function state(ri, index) {
+  return data.runs[ri].points.find(p => p.observation === index) || (data.runs[ri].extra_points || {})[index];
+}
+function describe(ri, point) {
+  const run = data.runs[ri];
   field('Run', run.run_id);
   field('Observation', point.observation);
   field('Role', point.role);
+  if (point.aggregation) {
+    field('Aggregation', point.aggregation);
+    field('Fragment end', point.end_reason);
+    field('Source records', point.member_count);
+  }
+  for (const change of point.code_changes) {
+    field('Code change (' + change.confidence + ')', change.paths.join(', '));
+    field('Edit result', change.result.source + ':' + change.result.line);
+  }
   field('Prediction MSE', point.prediction_mse === null ? 'unavailable (m0 or no error export)' : point.prediction_mse.toPrecision(6));
   field('Source', point.source || 'not recorded');
   field('Line', point.line === null ? 'not recorded' : point.line);
@@ -206,30 +253,150 @@ graph.on('plotly_click', function(event) {
     link.textContent = 'Open source log (line number shown above)';
     details.append(link);
   }
-  const xyz = point.coordinates;
-  const base = {customdata: [[key]], x: [[xyz[0]]], y: [[xyz[1]]]};
+}
+function location(record, side, ri) {
+  const lower = state(ri, record[side + '_lower']), upper = state(ri, record[side + '_upper']);
+  const weight = record[side + '_weight'];
+  if (lower.observation === upper.observation) return {ri, point: lower, interpolated: false};
+  return {ri, interpolated: true, lower, upper, weight,
+    point: {coordinates: lower.coordinates.map((v, i) => v * (1 - weight) + upper.coordinates[i] * weight)}};
+}
+function describeLocation(loc) {
+  if (!loc.interpolated) return describe(loc.ri, loc.point);
+  field('Interpolated location', data.runs[loc.ri].run_id + ': between observations ' +
+    loc.lower.observation + ' and ' + loc.upper.observation + '; upper weight=' + loc.weight.toPrecision(5));
+  describe(loc.ri, loc.lower);
+  describe(loc.ri, loc.upper);
+}
+function highlight(locations, positions=[], cells=[]) {
+  const coords = locations.map(p => p.point.coordinates);
+  const base = {x: [coords.map(p => p[0])], y: [coords.map(p => p[1])]};
   Plotly.restyle(graph, base, [data.highlights[0]]);
-  Plotly.restyle(graph, {...base, z: [[xyz[2]]]}, [data.highlights[1]]);
-  Plotly.restyle(graph, {
-    x: [point.prediction_mse === null ? [] : [point.timeline_x]],
-    y: [point.prediction_mse === null ? [] : [point.prediction_mse]],
-    customdata: [[key]]
-  }, [data.highlights[2]]);
+  Plotly.restyle(graph, {...base, z: [coords.map(p => p[2])]}, [data.highlights[1]]);
+  const observed = locations.filter(p => !p.interpolated && p.point.prediction_mse !== null);
+  Plotly.restyle(graph, {x: [observed.map(p => p.point.timeline_x)],
+    y: [observed.map(p => p.point.prediction_mse)]}, [data.highlights[2]]);
+  if (distance) Plotly.restyle(graph, {x: [positions.map(k => distance.records[k].position)],
+    y: [positions.map(k => distance.records[k].distance)]}, [data.highlights[3]]);
+  if (distance && distance.heatmap) Plotly.restyle(graph,
+    {x: [cells.map(p => p[1])], y: [cells.map(p => p[0])]}, [data.highlights[4]]);
+}
+function selectRecord(k) {
+  const r = distance.records[k];
+  details.replaceChildren();
+  field('Alignment', distance.alignment);
+  field('Alignment position', r.position);
+  field('Euclidean distance (original hidden space)', r.distance.toPrecision(7));
+  const locations = [location(r, 'a', 0), location(r, 'b', 1)];
+  locations.forEach(describeLocation);
+  highlight(locations, [k], distance.heatmap ? [[r.a_lower, r.b_lower]] : []);
+}
+graph.on('plotly_click', function(event) {
+  const clicked = event.points[0], key = clicked.customdata;
+  if (clicked.data && clicked.data.meta === 'distance_heatmap') {
+    const i = Number(clicked.y), j = Number(clicked.x), k = pairLookup.get(i + ',' + j);
+    if (k !== undefined) return selectRecord(k);
+    details.replaceChildren();
+    field('Alignment', 'Pair outside the chosen DTW path');
+    field('Euclidean distance (original hidden space)', clicked.z);
+    const locations = [{ri: 0, point: state(0, i)}, {ri: 1, point: state(1, j)}];
+    locations.forEach(describeLocation);
+    return highlight(locations, [], [[i, j]]);
+  }
+  if (!key || key.length !== 2) return;
+  if (key[0] === 'distance') return selectRecord(key[1]);
+  const ri = key[0], point = data.runs[ri].points[key[1]];
+  details.replaceChildren();
+  describe(ri, point);
+  const locations = [{ri, point}], cells = [];
+  let positions = [];
+  if (distance && distance.alignment === 'dtw') {
+    positions = (ri === 0 ? byA : byB).get(point.observation) || [];
+    field('DTW matches', positions.length ? positions.length : 'not sampled for DTW');
+    const other = new Set();
+    for (const k of positions) {
+      const r = distance.records[k];
+      cells.push([r.a_lower, r.b_lower]);
+      other.add(ri === 0 ? r.b_lower : r.a_lower);
+    }
+    for (const index of other) {
+      const match = {ri: 1 - ri, point: state(1 - ri, index)};
+      locations.push(match);
+      describeLocation(match);
+    }
+  } else if (distance && distance.alignment === 'index' && point.observation < distance.records.length) {
+    return selectRecord(point.observation);
+  }
+  highlight(locations, positions, cells);
 });
 """
 
 
-def _render_html(projected, pca, manifest, output, title, time_axis):
+def _distance_hover(record):
+    def label(side):
+        lower, upper, weight = (record[side + s] for s in ("_lower", "_upper", "_weight"))
+        return str(lower) if lower == upper else f"interpolated {lower}–{upper}, upper weight {weight:.4g}"
+    return f"A: {label('a')} | B: {label('b')}"
+
+
+def _distance_summary(distance):
+    if distance is None:
+        return ""
+    s = distance["summary"]
+    text = (f"{distance['alignment']} alignment · Euclidean distance in {distance['hidden_dim']} hidden dimensions · "
+            f"initial {s['initial_state_euclidean']:.5g} · final {s['final_state_euclidean']:.5g} · "
+            f"curve mean {s['mean_distance']:.5g} · maximum {s['maximum_distance']:.5g} "
+            f"at {s['maximum_position']:.5g}")
+    if "heatmap" in distance:
+        text += (f" · DTW inputs {distance['aligned_lengths'][0]}/{distance['original_lengths'][0]} A, "
+                 f"{distance['aligned_lengths'][1]}/{distance['original_lengths'][1]} B states")
+    return text
+
+
+def _plotly_distance(fig, distance, go):
+    records = distance["records"]
+    custom = [["distance", k] for k in range(len(records))]
+    fig.add_trace(go.Scatter(x=[r["position"] for r in records], y=[r["distance"] for r in records],
+                            text=[_distance_hover(r) for r in records], customdata=custom,
+                            mode="lines+markers", name="Hidden-state distance", showlegend=False,
+                            line={"color": "#7c3aed", "width": 1.5}, marker={"size": 4},
+                            hovertemplate="%{text}<br>Position=%{x:.6g}<br>Distance=%{y:.6g}<extra></extra>"), row=3, col=1)
+    fig.update_xaxes(title_text=distance["axis_label"], row=3, col=1)
+    fig.update_yaxes(title_text="Euclidean distance (hidden space)", rangemode="tozero", row=3, col=1)
+    if "heatmap" in distance:
+        matrix = distance["heatmap"]
+        fig.add_trace(go.Heatmap(x=matrix["b_indices"], y=matrix["a_indices"], z=matrix["costs"].tolist(),
+                                colorscale="Viridis", meta="distance_heatmap", name="Pairwise distance",
+                                colorbar={"title": "Distance", "len": .18, "y": .1},
+                                hovertemplate="A observation=%{y}<br>B observation=%{x}<br>Distance=%{z:.6g}<extra></extra>"), row=4, col=1)
+        fig.add_trace(go.Scatter(x=[r["b_lower"] for r in records], y=[r["a_lower"] for r in records],
+                                mode="lines+markers", line={"color": "white", "width": 2}, marker={"size": 4, "color": "white", "line": {"color": "#111827", "width": 1}},
+                                customdata=custom, text=[_distance_hover(r) for r in records],
+                                name="DTW path", showlegend=False, hovertemplate="%{text}<extra>DTW match</extra>"), row=4, col=1)
+        fig.update_xaxes(title_text="B original observation index", row=4, col=1)
+        fig.update_yaxes(title_text="A original observation index", autorange="reversed", row=4, col=1)
+
+
+def _render_html(projected, pca, manifest, output, title, time_axis, distance=None):
     try:
         import plotly.graph_objects as go
         from plotly.subplots import make_subplots
     except ImportError as exc:
         raise ValueError("HTML visualization needs Plotly. Install .[state-model-visualization].") from exc
     labels = [f"PC{i + 1} ({float(v):.1%})" for i, v in enumerate(pca["explained_variance_ratio"])]
-    fig = make_subplots(rows=2, cols=2, specs=[[{"type": "xy"}, {"type": "scene"}],
-                                             [{"type": "xy", "colspan": 2}, None]],
-                        row_heights=[.64, .36], vertical_spacing=.15,
-                        subplot_titles=("Shared PCA · 2D", "Shared PCA · 3D", "Next-observation prediction error"))
+    specs = [[{"type": "xy"}, {"type": "scene"}], [{"type": "xy", "colspan": 2}, None]]
+    titles = ["Shared PCA · 2D", "Shared PCA · 3D", "Next-observation prediction error"]
+    heights = [1.6, 1.]
+    if distance is not None:
+        specs.append([{"type": "xy", "colspan": 2}, None])
+        titles.append("Distance between trajectories · original hidden space")
+        heights.append(1.)
+        if "heatmap" in distance:
+            specs.append([{"type": "xy", "colspan": 2}, None])
+            titles.append("DTW correspondence · pairwise distance and alignment")
+            heights.append(1.2)
+    fig = make_subplots(rows=len(specs), cols=2, specs=specs, row_heights=heights,
+                        vertical_spacing=.08 if distance else .15, subplot_titles=titles)
     public_runs = []
     for ri, row in enumerate(projected):
         points = row["points"]
@@ -262,6 +429,8 @@ def _render_html(projected, pca, manifest, output, title, time_axis):
                                     marker={"color": row["color"], "size": 3},
                                     hovertemplate="%{text}<br>MSE=%{y:.6g}<extra></extra>"), row=2, col=1)
         public_runs.append({k: v for k, v in row.items() if k != "coordinates"})
+    if distance is not None:
+        _plotly_distance(fig, distance, go)
     highlights = []
     marker = dict(color="#111827", size=13, symbol="circle-open", line={"width": 3})
     highlights.append(len(fig.data))
@@ -273,7 +442,15 @@ def _render_html(projected, pca, manifest, output, title, time_axis):
     highlights.append(len(fig.data))
     fig.add_trace(go.Scatter(x=[], y=[], mode="markers", marker=marker, showlegend=False,
                             hoverinfo="skip"), row=2, col=1)
-    fig.update_layout(template="plotly_white", height=1000, margin=dict(l=70, r=40, t=65, b=70),
+    if distance is not None:
+        highlights.append(len(fig.data))
+        fig.add_trace(go.Scatter(x=[], y=[], mode="markers", marker=marker, showlegend=False,
+                                hoverinfo="skip"), row=3, col=1)
+        if "heatmap" in distance:
+            highlights.append(len(fig.data))
+            fig.add_trace(go.Scatter(x=[], y=[], mode="markers", marker={**marker, "color": "#ef4444"},
+                                    showlegend=False, hoverinfo="skip"), row=4, col=1)
+    fig.update_layout(template="plotly_white", height=1000 + 350 * (len(specs) - 2), margin=dict(l=70, r=110 if distance else 40, t=65, b=70),
                       hovermode="closest", uirevision="shared-pca",
                       legend=dict(groupclick="togglegroup", font={"size": 10}),
                       scene=dict(xaxis_title=labels[0], yaxis_title=labels[1], zaxis_title=labels[2], aspectmode="data"))
@@ -281,7 +458,7 @@ def _render_html(projected, pca, manifest, output, title, time_axis):
     fig.update_yaxes(title_text=labels[1], scaleanchor="x", scaleratio=1, row=1, col=1)
     fig.update_xaxes(title_text="Relative trajectory progress" if time_axis == "progress" else "Original observation index", row=2, col=1)
     fig.update_yaxes(title_text="Prediction MSE (embedding space)", rangemode="tozero", row=2, col=1)
-    payload = {"runs": public_runs, "highlights": highlights}
+    payload = {"runs": public_runs, "highlights": highlights, "distance": _distance_payload(distance)}
     fragment = fig.to_html(full_html=False, include_plotlyjs=True, div_id="trajectory-plot",
                            post_script=_CLICK_SCRIPT,
                            config={"responsive": True, "displaylogo": False,
@@ -289,6 +466,15 @@ def _render_html(projected, pca, manifest, output, title, time_axis):
     summary = (f"{len(projected)} trajectories · {manifest['fit_observations']:,} states used for PCA · "
                f"{sum(len(r['points']) for r in projected):,} displayed points · "
                f"PC1–3 explain {sum(manifest['explained_variance_ratio']):.1%} of state variance")
+    distance_info = ""
+    if distance is not None:
+        distance_info = (f"<p><strong>Distance pair:</strong> A: {html.escape(projected[0]['run_id'])}<br>"
+                         f"B: {html.escape(projected[1]['run_id'])}</p><p>{html.escape(_distance_summary(distance))}</p>"
+                         "<p>Click a distance point to inspect both locations. Interpolated locations show their source brackets. "
+                         "In DTW mode, click a trajectory state to highlight all its matches; omitted DTW inputs are marked not sampled. "
+                         "Heatmap cells outside the chosen DTW path can be inspected separately. "
+                         "Relative progress refers to the exported trajectory, including a prefix when truncated.</p>"
+                         f'<div class="links"><a href="{quote(output.with_suffix(".distance.csv").name)}">Aligned distances and source references (CSV)</a></div>')
     body = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)}</title><style>
@@ -299,6 +485,7 @@ a{{color:#1557b0}}.links a{{margin-right:20px}}
 </style></head><body><h1>{html.escape(title)}</h1><p class="muted">{html.escape(summary)}</p>
 <p>Open circle: first exported state. Filled diamond: last exported state. Click a legend entry to toggle a run across all views;
 double-click to isolate it. Click a plotted observation to inspect its source and highlight it across the views.</p>
+{distance_info}
 <p class="muted">Display sampling keeps uniform anchors and prediction-error peaks. Lines may skip observations.
 PCA uses every selected state; longer trajectories contribute more states. The prompt has no next-observation prediction error.
 Distances and semantic claims must be evaluated in the original hidden space.</p>
@@ -313,7 +500,14 @@ the line number identifies the corresponding record. Truncated trajectories end 
     output.write_text(body, encoding="utf-8")
 
 
-def _render_static(projected, pca, manifest, output, title, time_axis, dpi):
+def _cell_edges(indices):
+    if len(indices) == 1:
+        return [indices[0] - .5, indices[0] + .5]
+    middle = [(a + b) / 2 for a, b in zip(indices, indices[1:])]
+    return [2 * indices[0] - middle[0], *middle, 2 * indices[-1] - middle[-1]]
+
+
+def _render_static(projected, pca, manifest, output, title, time_axis, dpi, distance=None):
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -322,8 +516,9 @@ def _render_static(projected, pca, manifest, output, title, time_axis, dpi):
         raise ValueError("Static visualization needs Matplotlib. Install .[state-model-visualization].") from exc
     labels = [f"PC{i + 1} ({float(v):.1%})" for i, v in enumerate(pca["explained_variance_ratio"])]
     with plt.rc_context({"text.usetex": False, "text.parse_math": False}):
-        fig = plt.figure(figsize=(16, 10))
-        grid = fig.add_gridspec(2, 2, height_ratios=[1.4, 1])
+        extra = (1 + int("heatmap" in distance)) if distance is not None else 0
+        fig = plt.figure(figsize=(16, 10 + extra * 3.5))
+        grid = fig.add_gridspec(2 + extra, 2, height_ratios=[1.4, 1] + [1] * extra)
         xy, xyz, timeline = fig.add_subplot(grid[0, 0]), fig.add_subplot(grid[0, 1], projection="3d"), fig.add_subplot(grid[1, :])
         handles = []
         for row in projected:
@@ -348,6 +543,26 @@ def _render_static(projected, pca, manifest, output, title, time_axis, dpi):
         timeline.set_ylim(bottom=0)
         xy.grid(alpha=.2)
         timeline.grid(alpha=.2)
+        if distance is not None:
+            records = distance["records"]
+            distances = fig.add_subplot(grid[2, :])
+            distances.plot([r["position"] for r in records], [r["distance"] for r in records],
+                           color="#7c3aed", linewidth=1)
+            distances.set(title="Distance between trajectories · original hidden space", xlabel=distance["axis_label"],
+                          ylabel="Euclidean distance (hidden space)", ylim=(0, None))
+            distances.grid(alpha=.2)
+            if "heatmap" in distance:
+                matrix = distance["heatmap"]
+                alignment = fig.add_subplot(grid[3, :])
+                image = alignment.pcolormesh(_cell_edges(matrix["b_indices"]), _cell_edges(matrix["a_indices"]),
+                                            matrix["costs"].numpy(), shading="flat", cmap="viridis", rasterized=True)
+                alignment.plot([r["b_lower"] for r in records], [r["a_lower"] for r in records],
+                               color="white", linewidth=1.5, marker=".", markersize=3)
+                alignment.set(title="DTW correspondence · pairwise distance and alignment",
+                              xlabel="B original observation index", ylabel="A original observation index")
+                alignment.invert_yaxis()
+                fig.colorbar(image, ax=alignment, label="Euclidean distance", fraction=.03, pad=.02)
+            fig.text(.06, .89, _distance_summary(distance), fontsize=8)
         fig.suptitle(title, fontsize=17, x=.42)
         fig.text(.06, .92, f"{len(projected)} trajectories | {manifest['fit_observations']:,} PCA fit states | "
                  f"PC1–3 variance: {sum(manifest['explained_variance_ratio']):.1%}", fontsize=10)
@@ -370,7 +585,8 @@ def _write_coordinates(path, rows, projected, time_axis):
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["run_id", "adapter", "model", "observation", "progress", "pc1", "pc2", "pc3",
-                         "prediction_mse", "role", "source", "line", "additional_lines", "truncated"])
+                         "prediction_mse", "role", "source", "line", "additional_lines", "truncated",
+                         "aggregation", "end_reason", "member_count", "code_changes"])
         for row, projection in zip(rows, projected):
             for index in range(len(row["h"])):
                 point = _point(row, projection["coordinates"], index, time_axis)
@@ -378,25 +594,80 @@ def _write_coordinates(path, rows, projected, time_axis):
                                  row["metadata"].get("model", ""), index, point["progress"],
                                  *point["coordinates"], point["prediction_mse"], point["role"],
                                  point["source"], point["line"], json.dumps(point["additional_lines"]),
-                                 bool(row["metadata"].get("truncated", False))])
+                                 bool(row["metadata"].get("truncated", False)), point["aggregation"],
+                                 point["end_reason"], point["member_count"], json.dumps(point["code_changes"])])
+
+
+def _write_distances(path, rows, distance):
+    record_fields = ["position", "distance", "a_lower", "a_upper", "a_weight", "b_lower", "b_upper", "b_weight"]
+    source_fields = [side + bracket + suffix for side in ("a", "b") for bracket in ("_lower", "_upper")
+                     for suffix in ("_source", "_line")]
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=["alignment", "first_run", "second_run", *record_fields, *source_fields])
+        writer.writeheader()
+        for record in distance["records"]:
+            value = {"alignment": distance["alignment"], "first_run": rows[0]["run_id"],
+                     "second_run": rows[1]["run_id"], **record}
+            for side, row in zip(("a", "b"), rows):
+                for bracket in ("_lower", "_upper"):
+                    reference = row["provenance"][record[side + bracket]]
+                    value[side + bracket + "_source"] = reference.get("source", "")
+                    value[side + bracket + "_line"] = reference.get("line", "")
+            writer.writerow(value)
+
+
+def _distance_metadata(distance, csv_path):
+    if distance is None:
+        return None
+    result = {k: v for k, v in distance.items() if k not in {"records", "heatmap"}}
+    result.update(csv=csv_path.name, positions=len(distance["records"]),
+                  mean_weighting="one equal weight per distance-curve position")
+    if "heatmap" in distance:
+        matrix = distance["heatmap"]
+        result.update(a_indices=matrix["a_indices"], b_indices=matrix["b_indices"],
+                      matched_pairs=matrix["pairs"], dtw_total_cost=matrix["total_cost"],
+                      dtw_mean_euclidean=matrix["mean_distance"],
+                      unsampled_counts=[n - m for n, m in zip(distance["original_lengths"], distance["aligned_lengths"])],
+                      dtw_objective="minimum sum of Euclidean distances; ties prefer fewer steps, then diagonal/advance A/advance B",
+                      dtw_sampling="uniform original indices, endpoints retained, independent of PCA display sampling")
+    return result
 
 
 def visualize_states(states: Path, output: Path, *, run_ids: list[str] | None = None,
                      max_points=512, time_axis="observation", results_dir: Path | None = None,
-                     title="Agent-state trajectories", dpi=160, threads=1) -> dict:
+                     title="Agent-state trajectories", dpi=160, threads=1,
+                     distance_alignment=None, distance_points=201, dtw_max_points=512) -> dict:
     if max_points < 2 or dpi < 1 or threads < 1:
         raise ValueError("max-points must be at least 2; dpi and threads must be positive")
     if time_axis not in {"observation", "progress"}:
         raise ValueError("time-axis must be observation or progress")
+    if distance_alignment not in {None, "none", "progress", "dtw", "index"}:
+        raise ValueError("distance-alignment must be progress, dtw, index or none")
+    if distance_points < 2 or dtw_max_points < 2:
+        raise ValueError("distance-points and dtw-max-points must be at least 2")
     if output.suffix.lower() not in {".html", ".png", ".svg", ".pdf"}:
         raise ValueError("Visualization output must end in .html, .png, .svg or .pdf")
     torch.set_num_threads(threads)
     data, rows = load_trajectories(states, run_ids)
+    method = distance_alignment if distance_alignment is not None else ("progress" if len(rows) == 2 else "none")
+    if method != "none" and len(rows) != 2:
+        raise ValueError("Distance visualization requires exactly two trajectories; select them with --run")
+    distance = None
+    if method != "none":
+        if rows[0]["metadata"].get("aggregation") != rows[1]["metadata"].get("aggregation"):
+            raise ValueError("Distance visualization requires matching aggregation configurations")
+        distance = distance_series(rows[0]["h"], rows[1]["h"], method, distance_points, dtw_max_points)
+        distance["run_ids"] = [row["run_id"] for row in rows]
+        distance["truncated"] = [bool(row["metadata"].get("truncated", False)) for row in rows]
     pca = fit_shared_pca(rows)
     output = output.resolve()
     results = results_dir or Path(__file__).resolve().parent.parent / "results"
     projected = _project(rows, pca, max_points, time_axis, results, output)
+    if distance is not None:
+        _distance_points(rows, projected, distance, time_axis, results, output)
+    distance_path = output.with_suffix(".distance.csv")
     manifest = {"schema_version": 1, "method": "joint_unwhitened_pca",
+                "aggregation": data.get("aggregation"),
                 "checkpoint_sha256": data.get("checkpoint_sha256", "unknown"),
                 "states_file": str(states.resolve()), "states_sha256": hashlib.sha256(states.read_bytes()).hexdigest(),
                 "fit_observations": pca["fit_observations"], "hidden_dim": pca["hidden_dim"],
@@ -406,19 +677,25 @@ def visualize_states(states: Path, output: Path, *, run_ids: list[str] | None = 
                 "fit_weighting": "equal per observation across all selected runs",
                 "display_sampling": "uniform anchors plus bucket maxima of prediction MSE; endpoints retained",
                 "max_display_points_per_run": max_points, "time_axis": time_axis,
+                "distance": _distance_metadata(distance, distance_path),
                 "runs": [{"run_id": r["run_id"], "observations": r["observations"],
                           "displayed_observations": len(r["points"]), "color": r["color"],
                           "truncated": bool(r["metadata"].get("truncated", False))} for r in projected],
                 "note": "Projected distances do not establish original latent-space distances, true agent-state divergence, or goal equivalence."}
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.suffix.lower() == ".html":
-        _render_html(projected, pca, manifest, output, title, time_axis)
+        _render_html(projected, pca, manifest, output, title, time_axis, distance)
     else:
-        _render_static(projected, pca, manifest, output, title, time_axis, dpi)
+        _render_static(projected, pca, manifest, output, title, time_axis, dpi, distance)
     _write_coordinates(output.with_suffix(".csv"), rows, projected, time_axis)
+    if distance is not None:
+        _write_distances(distance_path, rows, distance)
+    else:
+        distance_path.unlink(missing_ok=True)
     output.with_suffix(".json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return {"output": str(output), "coordinates": str(output.with_suffix('.csv')),
             "projection": str(output.with_suffix('.json')), "trajectories": len(rows),
             "observations": pca["fit_observations"],
             "displayed_observations": sum(len(r["points"]) for r in projected),
+            "distance": manifest["distance"],
             "explained_variance_ratio": manifest["explained_variance_ratio"]}

@@ -21,7 +21,7 @@ from .change_reports import FILES_CHANGED_FILENAME, split_workspace_changes, wri
 from .claude_usage import detect_version as detect_claude_version, usage_settings as claude_usage_settings
 from .completion import agent_reported_error, completion_marker_found
 from .config import (argv_parts, deep_merge, project_paths, resolve_agent, resolve_args,
-                     resolve_metric_loc_exclusions, resolve_metric_subdirectories, resolve_path)
+                     resolve_metric_loc_exclusions, resolve_metric_subdirectories, resolve_path, resolve_state_capture)
 from .metrics import METRIC_KEYS, TOKEN_KEYS, _claude_model_usage, aggregate_metrics, collect_metrics
 from .filesystem import blocked_paths, restrict_agent
 from .launch import build_environment, describe_launch, redact_configuration
@@ -38,6 +38,8 @@ from .transcripts import _write_private, checkpoint_transcripts, preserve_transc
 from .validation import (ValidationSpec, describe_validation, resolve_validation, run_validation,
                          validation_protected_paths)
 from .workspace_metrics import WorkspaceSnapshot, unavailable_workspace_changes
+from .source_capture import StateCapture
+from .numerical_summary import attach_result_summaries, attach_validation_summary
 
 
 class TaskInterrupted(KeyboardInterrupt):
@@ -67,6 +69,7 @@ def derive(config: dict, exp: dict, base: Path, *, check_required_env: bool = Tr
         raise ValueError("cwd must be inside sandbox_dir for an initial_project_tarball experiment")
     resolve_metric_subdirectories(exp, sandbox if sandbox is not None else cwd)
     resolve_metric_loc_exclusions(exp)
+    resolve_state_capture(exp, base, sandbox if sandbox is not None else cwd)
     prompt = resolve_path(exp["prompt_file"], Path(__file__).resolve().parent.parent)
     future_cwd = (allow_missing_cwd and sandbox is not None and cwd.is_relative_to(sandbox)
                   and not cwd.exists())
@@ -230,6 +233,9 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
     metadata["workspace_root"] = str(workspace_root)
     metadata["metrics_subdirectories"] = resolve_metric_subdirectories(exp, workspace_root)
     metadata["metrics_loc_exclude"] = resolve_metric_loc_exclusions(exp)
+    capture_plan = resolve_state_capture(exp, base, workspace_root)
+    if capture_plan is not None:
+        metadata["state_capture_plan"] = capture_plan
     if archive is not None:
         metadata["initial_project_tarball"] = str(archive)
     if sandbox is not None:
@@ -286,17 +292,26 @@ def _execute_with_retries(config: dict, exp: dict, base: Path, *, run_dir: Path)
         for retry in range(limit + 1):
             if retry:
                 current["timeout_seconds"] = max(1, int(deadline - time.monotonic()))
+            capture_manager = current.get("_state_capture_manager")
+            capture_block = (capture_manager.begin(directory, current.get("_resume_session_id"))
+                             if capture_manager is not None else None)
+            if capture_block is not None:
+                current["_capture_invocation"] = capture_block
             try:
                 result = _execute_once(config, current, base, run_dir=directory)
             except TaskInterrupted as exc:
                 child_interrupted = True
                 result = exc.result
+                if capture_manager is not None:
+                    capture_manager.end(capture_block, result)
                 history.append(dict(result))
                 raise
             requested = current.get("_resume_session_id")
             observed = (result.get("parsed_output") or {}).get("session_id")
             if requested and observed and requested != observed:
                 result.update(status="agent_error", agent_error="Codex retry returned a different session than requested")
+            if capture_manager is not None:
+                capture_manager.end(capture_block, result)
             history.append(dict(result))
             message = provider_error(result) or ""
             transient = any(text in message.lower() for text in (
@@ -673,6 +688,10 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                 result["project_setup"] = exp["_project_setup"]
             found = None
             attempts.append(dict(result, successful_marker_found=found))
+    if not setup_failed and not interrupted and workspace_root is not None:
+        capture_settings = resolve_state_capture(exp, base, workspace_root)
+        if capture_settings is not None:
+            exp["_state_capture_manager"] = StateCapture(run_dir, capture_settings)
     try:
         for index in range(0 if interrupted or setup_failed else loops + 1):
             attempt_exp = dict(exp)
@@ -733,10 +752,20 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                     validation_started = time.monotonic()
                     trigger = f"after_agent_{result['status']}" if recovery else None
                     try:
+                        capture_manager = exp.get("_state_capture_manager")
+                        validation_spec = validation
+                        if capture_manager is not None:
+                            frozen_reference = capture_manager.frozen_result()
+                            capture_env = {**validation.env, "AGENT_HARNESS_STATE_CAPTURE": "1"}
+                            if frozen_reference:
+                                capture_env["AGENT_HARNESS_RESULT_REFERENCE_FILE"] = frozen_reference
+                            validation_spec = ValidationSpec(validation.command, validation.cwd, capture_env, validation.timeout_seconds)
                         if recovery:
-                            result["validation"] = run_validation(validation, attempt_dir, trigger=trigger)
+                            result["validation"] = run_validation(validation_spec, attempt_dir, trigger=trigger)
                         else:
-                            result["validation"] = run_validation(validation, attempt_dir)
+                            result["validation"] = run_validation(validation_spec, attempt_dir)
+                        if capture_manager is not None and result.get("state_capture"):
+                            capture_manager.bind_validation(result["state_capture"], result["validation"], attempt_dir)
                     except (OSError, ValueError, KeyboardInterrupt) as exc:
                         was_interrupted = isinstance(exc, KeyboardInterrupt)
                         result["validation"] = {**validation_plan,
@@ -747,6 +776,7 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                             result["validation"]["trigger"] = trigger
                     if result["validation"]["status"] == "interrupted":
                         interrupted = True
+            attach_validation_summary(result.get("validation"))
             _record_task_status(result, validation, interrupted=interrupted)
             (attempt_dir / "metadata.json").write_text(
                 json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -770,6 +800,11 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                   continue_prompt_file=str(continuation) if continuation else None,
                   successful_marker=marker, successful_marker_found=found,
                   max_continue_loops=loops, continue_loops=len(attempts) - 1)
+    if exp.get("_state_capture_manager") is not None:
+        manager = exp["_state_capture_manager"]
+        manager.publish()
+        result["state_capture_run"] = {"schema_version": 1, "index_file": "state_capture/index.json",
+                                       "references": manager.references, "errors": list(manager.errors)}
     file_report = workspace.pop("workspace_changes")
     result["metrics"] = _merge_metrics(aggregate_metrics([a["metrics"] for a in attempts]), workspace)
     result["metrics"]["subdirectories"] = {
@@ -821,6 +856,7 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
     _record_task_status(result, validation, interrupted=interrupted)
     for attempt in attempts:
         attempt.setdefault("task_status", _task_status(attempt, validation))
+    attach_result_summaries(result)
     (run_dir / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     if interrupted:
         raise TaskInterrupted(result)
@@ -936,6 +972,17 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
     if run_dir is None:
         run_dir = make_run_dir(config, base, exp["name"])
     plan, metadata, agent, cwd, prompt, timeout, policy, userenv = prepare(config, exp, base, run_dir)
+    if exp.get("_capture_invocation") is not None:
+        metadata["state_capture"] = exp["_capture_invocation"]
+        if metadata["state_capture"]["capture_prompts"]:
+            raw_prompt = (prompt.read_bytes() if plan.stdin_prompt else
+                          plan.argv[plan.prompt_arg_index].encode("utf-8") if plan.prompt_arg_index is not None else None)
+            if raw_prompt is not None:
+                frozen_prompt = exp["_state_capture_manager"].prompt(metadata["state_capture"], raw_prompt)
+                if frozen_prompt is not None:
+                    metadata["prompt_sha256"] = hashlib.sha256(raw_prompt).hexdigest()
+                    if plan.stdin_prompt:
+                        prompt = frozen_prompt
     metadata_path = run_dir / "metadata.json"
     if plan.unsupported and policy == "warn":
         metadata["warning"] = "Some requested parameters could not be mapped. See unsupported."
@@ -1037,7 +1084,7 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                     status = "launch_error"
                     raise
                 finally:
-                    if status in {"timeout", "interrupted", "launch_error"} or returncode not in (None, 0):
+                    if exp.get("_capture_invocation") is not None or status in {"timeout", "interrupted", "launch_error"} or returncode not in (None, 0):
                         try:
                             _end_process_group(proc)
                         except OSError as exc:

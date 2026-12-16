@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from .numerical_summary import attach_result_summaries
 
 
 SUMMARY_FILENAME = "terminal_summary.txt"
@@ -37,9 +38,11 @@ def save_summary(run_dir: Path, text: str) -> Path:
 def record_summary_file(result: dict, path: Path) -> None:
     """Add the report path while preserving every other stored metadata field."""
     result["terminal_summary_file"] = str(path)
+    attach_result_summaries(result)
     metadata_path = path.parent / "metadata.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if not isinstance(metadata, dict):
         raise ValueError("Run metadata must be a JSON object")
     metadata["terminal_summary_file"] = str(path)
+    attach_result_summaries(metadata)
     _atomic_write(metadata_path, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")

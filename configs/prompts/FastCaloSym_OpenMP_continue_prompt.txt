@@ -19,6 +19,15 @@ Read the progress file and supplied validation failure first.
 Resume at the first unfinished or failing step. Preserve working code,
 build caches, and established findings unless new evidence invalidates them.
 
+Independent acceptance requires both backends to match the harness-owned 46-cell
+reference: identical cell IDs and absolute energy errors at most 0.01. Missing
+numerical output fails, regardless of success markers. Preserve the exported
+`CaloGpuGeneral::simulate_hits(float, int, Chain0_Args&)` interface and return
+actual host cell data normally. Remove embedded test success exits that terminate
+the process inside GPU routines; preserve fatal handling of runtime errors.
+The harness runs this validator independently after your invocation. Do not
+modify its reference, observer, or checker.
+
 **Execution discipline and predictable runtime:**
 1. Establish the authoritative project root "~/CodeExp", build directories,
    toolchain, and acceptance checks before editing. Work from that

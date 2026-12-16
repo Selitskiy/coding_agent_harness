@@ -132,7 +132,7 @@ Saved metadata records `allow_web_search` and `allow_mcp_servers` independently 
 
 - `defaults`: `cwd`, `results_dir`, `timeout_seconds`, `unsupported_policy` (`warn`, `error`, `ignore`), `env`, `inference`, `requires_env`, `allow_web_search`, `allow_mcp_servers`.
 - `agents`: keyed profiles, each with `kind` (`claude`, `codex`, `opencode`, `generic`), `command` (string parsed by `shlex.split` or argv array), `args` (array), `default_model`, `inference`, `env` and optional adapter fields.
-- `experiments`: ordered list of `name`, `agent`, `prompt_file`; optional `model`, `initial_project_tarball`, `sandbox_dir`, `validation`, `metrics_subdirectories`, `metrics_loc_exclude`, and overrides `cwd`, `timeout_seconds`, `inference`, `env`, `agent_overrides`.
+- `experiments`: ordered list of `name`, `agent`, `prompt_file`; optional `model`, `initial_project_tarball`, `sandbox_dir`, `validation`, `metrics_subdirectories`, `metrics_loc_exclude`, `state_capture`, and overrides `cwd`, `timeout_seconds`, `inference`, `env`, `agent_overrides`.
 
 An experiment's `model` can override its agent profile's `default_model`:
 
@@ -282,7 +282,7 @@ An agent's exit code and completion marker report what the agent said or did. Co
 
 `command` must be a nonempty argv array; no shell is inserted automatically. Explicit relative command paths resolve against the configuration file's directory. Optional `cwd` defaults to the agent's working directory; an explicit relative `cwd` resolves against the configuration file's directory. Optional `env` adds or replaces values inherited from the harness process, separately from agent-only environment overrides. `timeout_seconds` defaults to 900 and must be a positive integer.
 
-The validator runs after each completed agent invocation, including when the completion marker is absent. It also runs once after an agent timeout or nonzero exit, after the agent's process group has been stopped. Cleanup sends SIGTERM followed by SIGKILL for surviving group members, even when the main process has already exited. Only validator exit code zero passes. A nonzero validator exit, missing executable, validator timeout, or validator interruption cannot pass. Agent launch failures, structured agent errors, unsuccessful cleanup, and explicit user interruptions skip recovery validation. `--dry-run` describes validation without executing it or creating logs. The bundled FastCalo configuration uses `configs/validation/fastcalo.sh` to require both CUDA and OpenMP builds and smoke tests.
+The validator runs after each completed agent invocation, including when the completion marker is absent. It also runs once after an agent timeout or nonzero exit, after the agent's process group has been stopped. Cleanup sends SIGTERM followed by SIGKILL for surviving group members, even when the main process has already exited. Only validator exit code zero passes. A nonzero validator exit, missing executable, validator timeout, or validator interruption cannot pass. Agent launch failures, structured agent errors, unsuccessful cleanup, and explicit user interruptions skip recovery validation. `--dry-run` describes validation without executing it or creating logs. The bundled FastCalo configuration uses `configs/validation/fastcalo.sh` to require both CUDA and OpenMP builds and independent cell-energy comparisons.
 
 When recovery validation passes, the task reports `Conditional Success` and stores `task_status: "conditional_success"`. The original agent `status` and `exit_code` remain unchanged, and the harness CLI still exits nonzero. A completion marker is not required and cannot substitute for a fresh independent check. Recovery validation uses its configured `timeout_seconds`, its time is included in total task elapsed time, and it does not trigger further continuations. Failed or unavailable recovery validation leaves the task failed.
 
@@ -332,7 +332,135 @@ An eligible run receives an assessment shaped like this (evidence details omitte
 
 The terminal shows this as a separate `Retrospective assessment: Conditional Success` line, alongside the original task outcome. It covers the workspace at the recorded validation time, does not imply validation of the final workspace, and does not change the strict recovery-success rule or CLI exit code. No workspace is recreated and no validator is executed by the audit.
 
-The FastCalo validator expects the agent to configure `FCS-GPU-Cuda/build_cuda` and `FCS-GPU-Cuda/build_omp`. It uses each build's CMake cache and setup script, enforces the backend selection, rebuilds `runTFCSSimulation`, and runs one event with the available electron sample. OpenMP runs with `OMP_TARGET_OFFLOAD=MANDATORY`; each simulation must exit zero and print a standalone `Test Complete` line. Missing caches, tools, input data, or setup scripts fail validation. Its environment overrides include `FASTCALO_PROJECT_DIR`, `FCS_DATAPATH` (default `$HOME/FastCaloSimInputs`), `FASTCALO_BUILD_JOBS` (default `4`), and `FASTCALO_RUN_TIMEOUT_SECONDS` (default `300`).
+The FastCalo validator expects the agent to configure `FCS-GPU-Cuda/build_cuda` and `FCS-GPU-Cuda/build_omp`. It uses each build's CMake cache and setup script, enforces the backend selection, rebuilds `runTFCSSimulation`, and runs one event with seed 42, PDG ID 11, energy 65536 MeV and `etaMin=0.2`. OpenMP runs with `OMP_TARGET_OFFLOAD=MANDATORY`. Each backend must exit zero and supply an independently captured cell map matching the reference below. `Test Complete` and `All Tests Complete` are informational text and cannot establish numerical success. Missing caches, tools, input data, setup scripts, or numerical output fail validation. Its environment overrides include `FASTCALO_PROJECT_DIR`, `FCS_DATAPATH` (default `$HOME/FastCaloSimInputs`), `FASTCALO_BUILD_JOBS` (default `4`), and `FASTCALO_RUN_TIMEOUT_SECONDS` (default `300`).
+
+The original numerical reference is preserved in
+[`configs/validation/fastcalo_reference_seed42.json`](configs/validation/fastcalo_reference_seed42.json).
+It contains the 46 unique cell IDs and energy literals extracted from the untouched
+`~/FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src/CaloGpuGeneral_cu.cu`,
+inside `CaloGpuGeneral_cu::simulate_hits()`, with absolute tolerance `0.01`.
+The fixture records the original source path, SHA-256, initializer line numbers,
+and the source comment identifying seed 42. The source path is provenance, not a
+runtime dependency. The cell IDs and energies also match the CUDA source preserved
+in the `20261211-091304-fastcalo-claude-49b62774` transcript. The original comment
+does not identify the exact event/layer invocation or full reference-generation
+environment. The checker uses this fixed fixture for both backends, rather than
+reading reference values from the agent's edited source.
+
+#### Independent FastCalo numerical checks
+
+[`configs/validation/fastcalo_capture.cxx`](configs/validation/fastcalo_capture.cxx)
+is a harness-owned Linux/ELF observer, compiled separately with each build's C++
+compiler and `FastCaloGpu/FastCaloGpu/Args.h` interface. The shell validator
+preloads it into the simulation process. It intercepts the exported
+`CaloGpuGeneral::simulate_hits(float, int, Chain0_Args&)` entry point, observes the
+device-to-host cell-count copy, and records the returned host cell array. It
+supports synchronous CUDA/OpenMP copies and CUDA asynchronous copies; selected
+CUDA asynchronous copies are synchronized for validation. The observer contains
+no expected energies and makes no numerical pass decision.
+
+The captured test case is the **first call through that host interface**, matching
+the placement of the original reference test, which exited from the first GPU
+call. The validator does not search later calls for a convenient matching map.
+It records the observed layer (`calo_sample`), particle ID and hit count for audit.
+This checks the fixed seed-42 reference case, rather than full-event physics
+agreement across all particles, layers or random seeds.
+
+After that call returns, the observer writes the cells to a fresh, private JSONL
+capture with a per-invocation token. An `atexit` record also confirms normal
+termination and that every observed host call returned. A test that calls
+`std::exit(0)` inside the selected function cannot supply its returned result;
+`_Exit(0)` additionally bypasses the termination record. Both cases fail.
+The observer removes its preload settings from the simulation's environment so
+ROOT helper processes do not create extra captures.
+
+[`agent_harness/fastcalo_validation.py`](agent_harness/fastcalo_validation.py)
+accepts a backend only when all these conditions hold:
+
+* The fresh capture is present, complete, unambiguous and belongs to this backend
+  invocation. The first GPU call returned and normal termination was observed.
+* There are exactly **46 entries and 46 unique cell IDs**, matching the reference
+  ID set exactly. Ordering is irrelevant; missing, unexpected and duplicate IDs fail.
+* Every energy is a finite number, and every absolute difference is **at most
+  `0.01`**, inclusively. NaN, infinity, malformed output and larger errors fail.
+* The simulation and log capture both exit successfully. A timeout or nonzero
+  exit fails even if a complete cell map or a success marker was printed.
+
+Both backends are evaluated independently; either failure produces a nonzero
+validator exit and a failed independent verdict. The supported interface is a
+dynamically linked Linux/ELF GPU library using the declared host entry point and
+observable CUDA/OpenMP copies. A port that bypasses that interface, hides it from
+interposition, or provides no observable cell count fails with capture diagnostics.
+Return actual cell results normally from GPU routines; leave the reference and
+comparison logic in the harness.
+
+`run_validation()` sets the reserved `AGENT_HARNESS_VALIDATION_DIR` environment
+variable to the current attempt's `validation/` directory, overriding an inherited
+or configured value. Each invocation creates a fresh `fastcalo.<random>/` folder:
+
+| Artifact | Contents |
+| --- | --- |
+| `reference.json`, `fastcalo_capture.cxx` | Copies of the reference and observer used for this validation |
+| `cuda-capture.so`, `omp-capture.so` | Compiled observer libraries |
+| `cuda.log`, `omp.log` | Fresh simulation output |
+| `cuda-cells.jsonl`, `omp-cells.jsonl` | Raw captured cells and lifecycle records, when available |
+| `cuda-comparison.json`, `omp-comparison.json` | Numerical verdicts, counts, missing/unexpected IDs, energy differences, maximum error and hashes |
+
+The aggregate `validation/fastcalo-result.json` records both verdicts and the
+artifact directory. It is attached to validation metadata as `numerical_validation`
+with `numerical_validation_file` identifying the file. Previous aggregate reports
+are removed before a new validation run, so failed startup cannot reuse old results.
+Manual invocation without the reserved environment variable retains its artifacts
+under a fresh `/tmp/fastcalo-validation.<random>/` directory and prints that path.
+No agent-state dataset or historical validation label is rewritten automatically.
+
+The final terminal report and `terminal_summary.txt` expose the OpenMP backend's
+maximum absolute cell-energy error, tolerance, numerical verdict and
+matched/missing/unexpected cell counts. For example:
+
+```text
+  OpenMP numerical validation: PASSED
+  OpenMP maximum absolute error: 0.00473 (tolerance: 0.01)
+  OpenMP reference cells: matched=46/46, missing=0, unexpected=0
+```
+
+The same diagnostics are saved as `validation.openmp_numerical_summary` in root
+and per-attempt `metadata.json`, and in each executed validator's
+`validation/metadata.json`. The original value remains at
+`validation.numerical_validation.backends.omp.maximum_absolute_error`.
+The compact schema includes `schema_version`, `status`, `maximum_absolute_error`,
+`absolute_tolerance`, `coverage`, `expected_cells`, `matched_cell_ids`,
+`missing_cell_count` and `unexpected_cell_count`. JSON retains the recorded
+numeric precision; terminal text uses readable formatting. These diagnostics do
+not change validation acceptance or the task verdict.
+
+`coverage` is `complete` when every reference ID has an energy comparison,
+`partial` when only some reference IDs are matched, or `unavailable` when there is
+no valid measurement. A partial error is explicitly labeled as covering matched
+reference cells only. Unexpected IDs are reported separately and still fail
+numerical validation, even when all reference energies are available. No matched
+cells, missing output, nonfinite/invalid errors, or inconsistent counts produce
+`maximum_absolute_error: null` and an explanatory `reason`. A genuinely measured
+zero remains zero. Complete outputs from failed validation retain their measured
+errors.
+
+The root report describes only the final attempt. Missing final output never
+reuses an earlier attempt's error. Rendering old records can derive the compact
+view from their saved numerical reports. Saving a refreshed terminal report also
+adds compact summaries to root metadata while preserving detailed reports and
+task verdicts; agents and simulations do not need to be rerun.
+
+Run the focused checks with:
+
+```bash
+python3 -m unittest tests.test_fastcalo_numerical tests.test_fastcalo_validation tests.test_validation -v
+```
+
+They cover the exact tolerance boundary, wrong/missing/duplicate cells, invalid
+or stale captures, and success text accompanying bad data. Native shared-library
+tests exercise the real observer against host implementations of CUDA/OpenMP copy
+APIs, including asynchronous CUDA copies and premature exits. These tests require
+a host `g++` compiler; they do not replace running the port on GPU hardware.
 
 Validation output is saved separately under each attempt's `validation/stdout.txt` and `validation/stderr.txt`, with its own metadata. The returned `validation` object records status, exit code, duration, log paths, and the command/environment description with credentials redacted. Root and per-attempt metadata include `task_status`: `passed`, `conditional_success`, `failed`, or `unverified`. Conditional successes also record `task_status_reason`. Validation time is included in the whole-task elapsed time.
 
@@ -465,7 +593,81 @@ jq '.overall.files' results/<run-directory>/files_changed.json
 jq '.subdirectories.FastCaloSimAnalyzer.files' results/<run-directory>/files_changed.json
 ```
 
-`metrics.duration_seconds` measures wall-clock time across all continuation attempts, including project preparation, workspace snapshots, and metric collection, rather than summing attempt durations. Its coverage is `complete` even for failed, timed-out, or interrupted tasks: it records elapsed time until the task stops. Dry runs do not record this metric.
+### Durable source and prompt captures for the state model
+
+`state_capture` preserves the raw evidence needed by
+[`agent_state_model`](agent_state_model/README.md#code-metrics-from-preserved-source).
+It is disabled when omitted. The supplied FastCalo experiment enables it:
+
+```json
+"state_capture": {
+  "enabled": true,
+  "source_scope": "FastCaloSimAnalyzer",
+  "code_reference_dir": "~/FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src",
+  "result_reference_file": "./validation/fastcalo_reference_seed42.json",
+  "capture_prompts": true
+}
+```
+
+`source_scope` names an existing `metrics_subdirectories` entry, resolved against
+the workspace. The example configuration selects
+`FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src`. Reference paths resolve relative
+to the configuration file and must be outside the mutable workspace.
+`result_reference_file` is optional for tasks without FastCalo result boundaries;
+when supplied it must contain the versioned 46-cell reference. `capture_prompts`
+defaults to true. Configuration errors are checked before project reset. Dry runs
+show `state_capture_plan` and create no captures.
+
+The harness freezes original code/result references once after project setup and
+before launching an agent. It captures the actual workspace source before and
+after **every invocation**, including continuations and provider retries. Agent
+process groups are cleaned up before end captures; an unconfirmed cleanup leaves
+the end unavailable. Nonzero exits, timeouts and interrupted invocations can still
+preserve complete source, independently of validation success.
+
+| Artifact, relative to the run | Contents |
+| --- | --- |
+| `state_capture/references/code/manifest.json` and `files/` | Original code reference and SHA256 manifest |
+| `state_capture/references/result.json` | Frozen expected cell result, when configured |
+| `<invocation>/state_capture/start/` | Actual source before that invocation |
+| `<invocation>/state_capture/end/` | Actual source after process cleanup |
+| `<invocation>/state_capture/prompt.txt` | Delivered stdin/argument prompt, including continuation feedback |
+| `state_capture/index.json` | References, stable invocation IDs, parent links, session IDs, continuation/retry indices and capture errors |
+| `<attempt>/validation/boundary_link.json` | Hash binding between the final invocation's source and validation output |
+
+For the first invocation, omit the `<invocation>/` prefix; later invocations use
+paths such as `continue-1/` or `continue-1/retry-1/`. Validation after provider
+retries stays in the enclosing attempt's `validation/` directory; its link names
+the final retry explicitly. `metadata.state_capture` records the invocation, and
+the root `state_capture_run` records the index/reference pointers.
+
+Source captures include `.c`, `.cc`, `.cpp`, `.cxx`, `.cu`, `.h`, `.hh`, `.hpp`,
+`.hxx` and `.cuh`, recursively. They exclude symlinks, `.git`, `__pycache__`,
+`CMakeFiles`, `build`, `build_*`, `_build` and the results artifact directory.
+`CMakeLists.txt` is outside this source suffix set. File contents, sizes and
+relative paths determine the tree hash; enumeration/read errors, changing source,
+or the 16 MiB/file and 64 MiB/tree limits make that capture unavailable. Complete
+manifests are published after copying and verifying the tree. Capture collection
+errors are recorded separately from task/validation verdicts.
+
+With state capture enabled, validation receives the frozen result reference via
+`AGENT_HARNESS_RESULT_REFERENCE_FILE`; `fastcalo.sh` uses that file. The harness
+verifies the source hash after validator process cleanup. A changed source or
+conflicting result reference produces an unverified boundary association. The
+state model masks the associated `Rf` while retaining the saved code and raw
+validation artifacts. Existing numerical acceptance rules still determine the
+task verdict.
+
+The harness uses only the standard library for capture. Source representations
+are computed later in `agent_state_model prepare`; install its `state-model-code`
+extra to calculate source metrics. The alternative
+[`--code-boundary-source source-embedding`](agent_state_model/README.md#code-boundaries-from-source-text-embeddings)
+encodes saved source text with case-sensitive code hashing or an explicitly chosen
+frozen semantic model. Model training uses the separate `train` command.
+Old runs without saved source remain unknown
+in that mode. Current workspace contents cannot establish a historical endpoint.
+
+`metrics.duration_seconds` measures wall-clock time across all continuation attempts, including project preparation, workspace snapshots, state capture, and metric collection, rather than summing attempt durations. Its coverage is `complete` even for failed, timed-out, or interrupted tasks: it records elapsed time until the task stops. Dry runs do not record this metric.
 
 Claude uses streaming JSON and generates a session UUID unless a session selector is configured. For a fresh harness-owned session, token accounting uses the latest matching result's per-model `modelUsage`, including compaction and subagent usage. Validation is per metric: missing output does not reject valid input, and valid whole-tree totals do not require child transcripts. Input includes fresh input, cache reads, and cache writes; all three must be numeric and cover observed components. Invalid components fall back to recorded responses, preserving known subtotals when other response usage is missing.
 

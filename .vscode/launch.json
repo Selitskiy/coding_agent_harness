@@ -60,7 +60,9 @@
         "--output",
         "${workspaceFolder}/agent_state_model/artifacts/dataset.pt",
         "--embedding-dim",
-        "128"
+        "128",
+        "--aggregation",
+        "identity"
       ],
       "console": "integratedTerminal",
       "justMyCode": true

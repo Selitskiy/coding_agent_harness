@@ -1,5 +1,7 @@
 import json
+import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,9 +10,19 @@ from pathlib import Path
 
 
 VALIDATOR = Path(__file__).resolve().parents[1] / "configs/validation/fastcalo.sh"
+REFERENCE = VALIDATOR.with_name("fastcalo_reference_seed42.json")
 
 
+@unittest.skipUnless(shutil.which("g++"), "requires a host C++ compiler for a stub shared library")
 class FastCaloValidationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.native = tempfile.TemporaryDirectory(prefix="fastcalo-stub-")
+        cls.addClassCleanup(cls.native.cleanup)
+        cls.stub = Path(cls.native.name) / "stub.so"
+        subprocess.run([shutil.which("g++"), "-x", "c++", "-shared", "-fPIC", "-o", str(cls.stub), "-"],
+                       input="extern \"C\" void stub() {}", text=True, check=True, capture_output=True)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="fastcalo-validator-")
         self.addCleanup(temporary.cleanup)
@@ -50,8 +62,11 @@ elif os.environ.get('VALIDATOR_FAIL_BUILD') == mode:
 # A build log marker must never substitute for a runtime marker.
 print('Test Complete (build output only)')
 """)
-        for tool in ("cc", "cxx", "nvcc", "make"):
+        for tool in ("cc", "nvcc", "make"):
             self.executable(self.tools / tool, "import sys\nsys.exit(0)\n")
+        self.executable(self.tools / "cxx", """import os, shutil, sys
+shutil.copyfile(os.environ['VALIDATOR_STUB_SO'], sys.argv[sys.argv.index('-o') + 1])
+""")
         for mode in ("cuda", "omp"):
             build = self.project / f"build_{mode}"
             prefix = build / "x86_64-ubuntu2204-clang181-opt"
@@ -71,6 +86,19 @@ with open(os.environ['VALIDATOR_RECORD'], 'a') as stream:
                                 cuda_only=os.environ.get('VALIDATOR_CUDA_ONLY'),
                                 library_path=os.environ.get('LD_LIBRARY_PATH'))) + '\\n')
 print('diagnostic-' + mode, file=sys.stderr)
+if os.environ.get('VALIDATOR_NO_CELLS') != mode:
+    cells = json.loads(pathlib.Path(os.environ['VALIDATOR_REFERENCE']).read_text())['cells']
+    if os.environ.get('VALIDATOR_BAD_ENERGY') == mode:
+        cells[0]['energy'] += 1
+    if os.environ.get('VALIDATOR_SEVEN_CELLS') == mode:
+        cells = cells[:7]
+    token = os.environ['FASTCALO_CAPTURE_TOKEN']
+    records = [dict(type='capture_start', schema_version=1, backend=mode, token=token, pid=os.getpid()),
+               dict(type='cells', call_index=0, calo_sample=1, pdg_id=11, nhits=1220, count=len(cells), cells=cells),
+               dict(type='capture_end', token=token, calls=1, returned_calls=1)]
+    if os.environ.get('VALIDATOR_NO_FOOTER') == mode:
+        records.pop()
+    pathlib.Path(os.environ['FASTCALO_CAPTURE_PATH']).write_text(''.join(json.dumps(r) + '\\n' for r in records))
 if os.environ.get('VALIDATOR_MISLEADING_MARKER') == mode:
     print('Test Complete was not reached')
 elif os.environ.get('VALIDATOR_NO_MARKER') != mode:
@@ -97,10 +125,13 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
     def validate(self, **overrides):
         environment = os.environ.copy()
         for name in ("FASTCALO_PROJECT_DIR", "FASTCALO_RUN_TIMEOUT_SECONDS", "VALIDATOR_FAIL_BUILD",
-                     "VALIDATOR_FAIL_RUN", "VALIDATOR_NO_MARKER", "VALIDATOR_MISLEADING_MARKER", "VALIDATOR_SLEEP"):
+                     "VALIDATOR_FAIL_RUN", "VALIDATOR_NO_MARKER", "VALIDATOR_MISLEADING_MARKER", "VALIDATOR_SLEEP",
+                     "VALIDATOR_NO_CELLS", "VALIDATOR_BAD_ENERGY", "VALIDATOR_SEVEN_CELLS", "VALIDATOR_NO_FOOTER"):
             environment.pop(name, None)
         environment.update(FCS_DATAPATH=str(self.data), VALIDATOR_RECORD=str(self.record),
-                           FASTCALO_BUILD_JOBS="2", OMP_TARGET_OFFLOAD="DISABLED", **overrides)
+                           FASTCALO_BUILD_JOBS="2", OMP_TARGET_OFFLOAD="DISABLED",
+                           VALIDATOR_REFERENCE=str(REFERENCE), VALIDATOR_STUB_SO=str(self.stub),
+                           AGENT_HARNESS_VALIDATION_DIR=str(self.root / "validation"), **overrides)
         return subprocess.run(["/bin/bash", str(VALIDATOR)], cwd=self.root, env=environment,
                               capture_output=True, text=True, timeout=10)
 
@@ -128,40 +159,66 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
                 self.assertIsNone(event["offload"])
         self.assertIn("diagnostic-cuda", result.stdout + result.stderr)
         self.assertIn("diagnostic-omp", result.stdout + result.stderr)
+
+    def test_harness_frozen_reference_is_used_and_reported(self):
+        frozen = self.root / "frozen-reference.json"
+        frozen.write_text(json.dumps(json.loads(REFERENCE.read_text()), indent=4) + "\n")
+        result = self.validate(AGENT_HARNESS_RESULT_REFERENCE_FILE=str(frozen))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads((self.root / "validation/fastcalo-result.json").read_text())
+        expected_hash = hashlib.sha256(frozen.read_bytes()).hexdigest()
+        self.assertNotEqual(expected_hash, hashlib.sha256(REFERENCE.read_bytes()).hexdigest())
+        for backend in ("cuda", "omp"):
+            self.assertEqual(report["backends"][backend]["reference_sha256"], expected_hash)
         self.assertIn("validation passed", result.stdout)
 
     def test_build_failure_prevents_runtime_and_success(self):
         result = self.validate(VALIDATOR_FAIL_BUILD="cuda")
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(event["event"] == "run" for event in self.events()))
+        self.assertEqual([event["mode"] for event in self.events() if event["event"] == "run"], ["omp"])
         self.assertNotIn("validation passed", result.stdout)
 
     def test_nonzero_runtime_fails_even_after_completion_marker(self):
         result = self.validate(VALIDATOR_FAIL_RUN="omp")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([event["mode"] for event in self.events() if event["event"] == "run"], ["cuda", "omp"])
-        self.assertIn("omp simulation exited with status 9", result.stderr)
+        self.assertIn("omp simulation exited with status 9", result.stdout)
         self.assertNotIn("validation passed", result.stdout)
 
-    def test_runtime_marker_is_required_even_when_build_prints_it(self):
-        result = self.validate(VALIDATOR_NO_MARKER="omp")
+    def test_numerical_output_is_required_even_when_runtime_and_build_print_success(self):
+        result = self.validate(VALIDATOR_NO_CELLS="omp")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("build output only", result.stdout)
-        self.assertIn("omp simulation did not print Test Complete", result.stderr)
+        self.assertIn("Invalid numerical output", result.stdout)
         self.assertNotIn("validation passed", result.stdout)
 
     def test_runtime_timeout_fails_instead_of_accepting_partial_output(self):
         result = self.validate(VALIDATOR_SLEEP="omp", FASTCALO_RUN_TIMEOUT_SECONDS="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("omp simulation exited with status 124", result.stderr)
+        self.assertIn("omp simulation exited with status 124", result.stdout)
         self.assertNotIn("validation passed", result.stdout)
 
     def test_misleading_completion_message_does_not_pass(self):
-        result = self.validate(VALIDATOR_MISLEADING_MARKER="omp")
+        result = self.validate(VALIDATOR_MISLEADING_MARKER="omp", VALIDATOR_BAD_ENERGY="omp")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Test Complete was not reached", result.stdout)
-        self.assertIn("omp simulation did not print Test Complete", result.stderr)
+        self.assertIn("cell energies exceed absolute tolerance", result.stdout)
         self.assertNotIn("validation passed", result.stdout)
+
+    def test_valid_numerical_output_does_not_need_a_success_marker(self):
+        result = self.validate(VALIDATOR_NO_MARKER="omp")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads((self.root / "validation/fastcalo-result.json").read_text())
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["backends"]["omp"]["actual_cells"], 46)
+
+    def test_seven_cells_and_premature_exit_cannot_pass(self):
+        for option in ("VALIDATOR_SEVEN_CELLS", "VALIDATOR_NO_FOOTER"):
+            with self.subTest(option=option):
+                result = self.validate(**{option: "omp"})
+                self.assertNotEqual(result.returncode, 0)
+                report = json.loads((self.root / "validation/fastcalo-result.json").read_text())
+                self.assertEqual(report["backends"]["omp"]["status"], "failed")
 
     def test_each_backend_library_directory_precedes_inherited_backend_paths(self):
         prefix = "x86_64-ubuntu2204-clang181-opt/lib"

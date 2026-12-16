@@ -109,6 +109,11 @@ class VisualizationTests(unittest.TestCase):
         from agent_state_model.visualization import visualize_states
         row = self.row("a", [[0, 0], [1, 2], [2, 4], [4, 3]], torch.tensor([.1, .9, .2]))
         row["provenance"][2]["additional_lines"] = [15, 18]
+        change = {"confidence": "heuristic", "paths": ["src/kernel.cpp"],
+                  "request": {"source": "stdout.txt", "line": 15},
+                  "result": {"source": "continue-1/stdout.txt", "line": 18}}
+        row["provenance"][2].update(aggregation="code-change", end_reason="code_change",
+                                     members=[{"line": 3}, {"line": 15}, {"line": 18}], code_changes=[change])
         row["metadata"]["truncated"] = True
         source = self.root / "results" / "a" / "stdout.txt"
         source.parent.mkdir(parents=True)
@@ -124,6 +129,10 @@ class VisualizationTests(unittest.TestCase):
         self.assertAlmostEqual(point["prediction_mse"], .9)
         self.assertEqual(point["line"], 3)
         self.assertEqual(point["additional_lines"], [15, 18])
+        self.assertEqual(point["aggregation"], "code-change")
+        self.assertEqual(point["end_reason"], "code_change")
+        self.assertEqual(point["member_count"], 3)
+        self.assertEqual(point["code_changes"], [change])
         self.assertEqual(point["timeline_x"], 2 / 3)
         self.assertIsNone(payload["runs"][0]["points"][0]["prediction_mse"])
         self.assertTrue(point["source_href"].endswith("results/a/stdout.txt"))
@@ -144,6 +153,8 @@ class VisualizationTests(unittest.TestCase):
             csv_rows = list(csv.DictReader(stream))
         self.assertEqual(len(csv_rows), 4)
         self.assertEqual(csv_rows[0]["prediction_mse"], "")
+        self.assertEqual(csv_rows[2]["aggregation"], "code-change")
+        self.assertEqual(json.loads(csv_rows[2]["code_changes"]), [change])
 
     @unittest.skipUnless(importlib.util.find_spec("plotly"), "optional Plotly not installed")
     def test_html_escapes_untrusted_labels_and_csv_retains_unsampled_states(self):

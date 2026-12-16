@@ -81,6 +81,7 @@ class StateModelTests(unittest.TestCase):
         from agent_state_model.comparison import compare_states
         data = {"samples": [self.sample(str(i), length=i + 2) for i in range(6)],
                 "embedding": {"kind": "hash", "dimension": 16, "version": 1},
+                "aggregation": {"version": 1, "mode": "identity"},
                 "code_features": ["lines"], "result_features": ["error"]}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -89,11 +90,17 @@ class StateModelTests(unittest.TestCase):
             saved = torch.load(root / "model.pt", weights_only=True)
             self.assertIsNotNone(metrics["test"])
             self.assertIn("optimizer_state", saved)
+            self.assertEqual(saved["aggregation"], data["aggregation"])
             self.assertEqual(saved["split"], {k: v for k, v in json.loads((root / "split.json").read_text()).items() if k in {"train", "validation", "test"}})
             export_states(data, root / "model.pt", root / "states.pt")
             states = torch.load(root / "states.pt", weights_only=True)
             self.assertEqual(len(states["trajectories"]), 6)
             self.assertEqual(states["trajectories"][0]["h"].shape, (2, 8))
+            self.assertEqual(states["aggregation"], data["aggregation"])
+            with self.assertRaisesRegex(ValueError, "incompatible aggregation"):
+                export_states({**data, "aggregation": {"version": 1, "mode": "none"}},
+                              root / "model.pt", root / "wrong-mode.pt")
+            self.assertFalse((root / "wrong-mode.pt").exists())
             comparison = compare_states(root / "states.pt", "0", "0")
             self.assertEqual(comparison["final_state_euclidean"], 0.)
             self.assertEqual(comparison["dtw_mean_euclidean"], 0.)

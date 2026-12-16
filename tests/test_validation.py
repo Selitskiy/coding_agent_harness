@@ -95,6 +95,7 @@ assert sys.stdin.read() == ''
 assert os.environ['VALIDATION_INHERITED'] == 'inherited'
 assert os.environ['VALIDATION_OVERRIDE'] == 'configured'
 assert os.environ['API_TOKEN'] == 'private-validator-value'
+assert Path(os.environ['AGENT_HARNESS_VALIDATION_DIR']).name == 'validation'
 print(json.dumps({'cwd': str(Path.cwd()), 'override': os.environ['VALIDATION_OVERRIDE']}))
 print('diagnostic', file=sys.stderr)
 """, env={"VALIDATION_OVERRIDE": "configured", "API_TOKEN": "private-validator-value"})
@@ -113,6 +114,20 @@ print('diagnostic', file=sys.stderr)
         self.assertNotIn("private-validator-value", metadata_path.read_text())
         self.assertFalse((self.attempt / "stdout.txt").exists())
         self.assertFalse((self.attempt / "stderr.txt").exists())
+
+    def test_numerical_report_is_attached_and_previous_report_is_not_reused(self):
+        spec = self.script('''import json, os
+from pathlib import Path
+path=Path(os.environ['AGENT_HARNESS_VALIDATION_DIR'])/'fastcalo-result.json'
+path.write_text(json.dumps({'schema_version':1,'kind':'fastcalo_cell_energy','status':'passed','backends':{}}))
+''', env={"AGENT_HARNESS_VALIDATION_DIR": str(self.root / "wrong")})
+        first = run_validation(spec, self.attempt)
+        self.assertEqual(first["numerical_validation"]["status"], "passed")
+        self.assertEqual(first["environment_overrides"]["AGENT_HARNESS_VALIDATION_DIR"], str(self.attempt / "validation"))
+        self.assertFalse((self.root / "wrong").exists())
+        second = run_validation(self.script("raise SystemExit(1)"), self.attempt)
+        self.assertEqual(second["status"], "failed")
+        self.assertNotIn("numerical_validation", second)
 
     def test_nonzero_exit_is_failed_even_when_stdout_claims_completion(self):
         spec = self.script("import sys\nprint('All Tests Complete')\nprint('validation failed', file=sys.stderr)\nsys.exit(7)\n")

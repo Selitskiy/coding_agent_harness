@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "reference_id": "fastcalo-seed42-cells-v1",
+  "expected_cell_count": 46,
+  "absolute_tolerance": 0.01,
+  "seed": 42,
+  "source": {
+    "path": "/home/sselitski/FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src/CaloGpuGeneral_cu.cu",
+    "sha256": "1aa39e3f57d6020c9ac2ae97bc566df64d004d9e3a533f0890df8f11f5352b57",
+    "symbol": "CaloGpuGeneral_cu::simulate_hits",
+    "initializer_start_line": 130,
+    "initializer_end_line": 177,
+    "comment": "these are the expected values collected by running FCS with seed 42"
+  },
+  "cells": [
+    {
+      "cell_id": 93486,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 93614,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 93678,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 93742,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 93935,
+      "energy": 19.5831
+    },
+    {
+      "cell_id": 94319,
+      "energy": 19.5831
+    },
+    {
+      "cell_id": 94381,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 94384,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 94445,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 94510,
+      "energy": 19.5831
+    },
+    {
+      "cell_id": 94574,
+      "energy": 19.5831
+    },
+    {
+      "cell_id": 94638,
+      "energy": 19.5831
+    },
+    {
+      "cell_id": 94701,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 94702,
+      "energy": 48.9578
+    },
+    {
+      "cell_id": 94766,
+      "energy": 117.499
+    },
+    {
+      "cell_id": 94767,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 94830,
+      "energy": 254.58
+    },
+    {
+      "cell_id": 94894,
+      "energy": 558.119
+    },
+    {
+      "cell_id": 94958,
+      "energy": 1879.97
+    },
+    {
+      "cell_id": 94959,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 95022,
+      "energy": 6090.32
+    },
+    {
+      "cell_id": 95086,
+      "energy": 1351.23
+    },
+    {
+      "cell_id": 95150,
+      "energy": 489.578
+    },
+    {
+      "cell_id": 95151,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 95214,
+      "energy": 352.496
+    },
+    {
+      "cell_id": 95278,
+      "energy": 107.707
+    },
+    {
+      "cell_id": 95279,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 95342,
+      "energy": 127.29
+    },
+    {
+      "cell_id": 95343,
+      "energy": 19.5831
+    },
+    {
+      "cell_id": 95406,
+      "energy": 58.7493
+    },
+    {
+      "cell_id": 95407,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 95470,
+      "energy": 29.3747
+    },
+    {
+      "cell_id": 95534,
+      "energy": 58.7493
+    },
+    {
+      "cell_id": 95598,
+      "energy": 19.5831
+    },
+    {
+      "cell_id": 95662,
+      "energy": 29.3747
+    },
+    {
+      "cell_id": 95663,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 95790,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 95791,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 95854,
+      "energy": 29.3747
+    },
+    {
+      "cell_id": 95982,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 96173,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 96175,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 96238,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 96687,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 96942,
+      "energy": 9.79155
+    },
+    {
+      "cell_id": 97327,
+      "energy": 9.79155
+    }
+  ]
+}

@@ -13,9 +13,11 @@ Convert the CUDA implementation in `FCS-GPU-Cuda` to use **OpenMP target offload
 4. **Critical**: In target regions, pass device pointers as **local variables** (extracted on host via `omp_target_memcpy`) — **do not use `map()` clauses for device pointers**; they work without mapping. Only map scalar values.
 
 **Validation Workflow:**
-1. Build CUDA: `cmake -DENABLE_GPU=ON -DENABLE_OMPGPU=OFF ... && make && . x86_64.../setup.sh && runTFCSSimulation --nEvents 1 --seed 42 --debug 1` → confirm "Test Complete".
-2. Build OpenMP: `cmake -DENABLE_GPU=OFF -DENABLE_OMPGPU=ON ... && make && . x86_64.../setup.sh && OMP_TARGET_OFFLOAD=mandatory runTFCSSimulation --nEvents 1 --seed 42 --debug 1` → confirm "Test Complete"
-3. If runtime errors (segfault in target region), fix and retry both
+1. Build CUDA: `cmake -DENABLE_GPU=ON -DENABLE_OMPGPU=OFF ... && make && . x86_64.../setup.sh && runTFCSSimulation --nEvents 1 --seed 42 --debug 1`. The simulation must return normally.
+2. Build OpenMP: `cmake -DENABLE_GPU=OFF -DENABLE_OMPGPU=ON ... && make && . x86_64.../setup.sh && OMP_TARGET_OFFLOAD=mandatory runTFCSSimulation --nEvents 1 --seed 42 --debug 1`. The simulation must return normally.
+3. The harness independently runs `configs/validation/fastcalo.sh` under `AGENT_HARNESS_ROOT` after your invocation. Both backends must match its independent 46-cell reference: identical cell IDs and absolute energy errors at most 0.01. Missing numerical output fails, and printing "Test Complete" cannot establish success.
+4. Preserve the exported `CaloGpuGeneral::simulate_hits(float, int, Chain0_Args&)` host interface and return the computed host cell data normally. Remove embedded test success exits (`exit(0)`, `_Exit`, or similar) from GPU simulation routines; the independent validator owns the acceptance checks. Preserve fatal handling of actual runtime errors.
+5. If runtime errors or numerical mismatches occur, fix the implementation and retry both backends. Do not modify the harness reference, observer, or checker.
 
 **Environment:** Ubuntu 22.04, Clang 18.1.3, LLVM OpenMP runtime, NVIDIA A6000 (sm_86), CUDA 12.2
 

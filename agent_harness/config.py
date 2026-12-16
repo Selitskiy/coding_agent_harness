@@ -82,6 +82,37 @@ def resolve_metric_loc_exclusions(exp: dict) -> list[str]:
     return validate_loc_exclude_patterns(patterns)
 
 
+def resolve_state_capture(exp: dict, base: Path, root: Path) -> dict | None:
+    value = exp.get("state_capture")
+    if value is None:
+        return None
+    allowed = {"enabled", "source_scope", "code_reference_dir", "result_reference_file", "capture_prompts"}
+    if not isinstance(value, dict) or set(value) - allowed:
+        raise ValueError("state_capture must contain only enabled, source_scope, code_reference_dir, result_reference_file, capture_prompts")
+    for key in ("enabled", "capture_prompts"):
+        if key in value and not isinstance(value[key], bool):
+            raise ValueError(f"state_capture.{key} must be a boolean")
+    if not value.get("enabled", False):
+        return None
+    scope = value.get("source_scope")
+    scopes = resolve_metric_subdirectories(exp, root)
+    if not isinstance(scope, str) or scope not in scopes:
+        raise ValueError("state_capture.source_scope must name a metrics_subdirectories entry")
+    result = {"enabled": True, "source_scope": scope, "capture_prompts": value.get("capture_prompts", True),
+              "workspace_source": str(Path(root).resolve() / scopes[scope])}
+    for key in ("code_reference_dir", "result_reference_file"):
+        recorded = value.get(key)
+        if recorded is None and key == "result_reference_file":
+            continue
+        if not isinstance(recorded, str) or not recorded.strip() or "\0" in recorded:
+            raise ValueError(f"state_capture.{key} must be a nonempty path")
+        path = resolve_path(recorded, base)
+        if path.is_relative_to(Path(root).resolve()):
+            raise ValueError(f"state_capture.{key} must be outside the mutable workspace")
+        result[key] = str(path)
+    return result
+
+
 def argv_parts(value: str | list[str]) -> list[str]:
     if isinstance(value, str):
         return shlex.split(value, posix=True)

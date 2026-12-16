@@ -9,6 +9,9 @@ import math
 from pathlib import Path
 from typing import Iterator
 
+from .aggregation import aggregate
+from .code_changes import aggregation_config, tool_records
+
 
 CODE_FEATURES = ["change.lines_added", "change.lines_removed", "change.files_created",
                  "change.files_modified", "change.files_deleted"]
@@ -56,6 +59,7 @@ class Event:
     session: str = ""
     line: int = 0
     source: str = ""
+    tools: list[dict] = field(default_factory=list)
 
 
 def events(path: Path, kind: str, notes: list[str]) -> Iterator[Event]:
@@ -147,10 +151,13 @@ def events(path: Path, kind: str, notes: list[str]) -> Iterator[Event]:
                     identity = step or p.get("messageID", "")
                     text = f"[tool {p.get('tool', '')}] {_canonical(state.get('input', {}))}"
                     text += "\n[tool_result] " + _content(state.get("output", state.get("error", "")))
+            tools = tool_records(e, kind) if role else []
+            if role and not text.strip() and tools:
+                text = "[tool_result]"
             if role and text.strip():
                 if not identity and e.get("ordinal") is not None:
                     identity = f"ordinal:{e['ordinal']}"
-                yield Event(role, text.strip(), str(identity), str(session), line_number, str(path))
+                yield Event(role, text.strip(), str(identity), str(session), line_number, str(path), tools)
     if malformed:
         notes.append(f"{path.name}: skipped {malformed} non-JSON or incomplete lines")
 
@@ -173,7 +180,7 @@ def _source(attempt: dict, directory: Path, kind: str) -> Path | None:
     return None
 
 
-def _attempts(metadata: dict, root: Path) -> list[tuple[dict, Path]]:
+def _attempts(metadata: dict, root: Path) -> list[tuple[dict, Path, Path]]:
     def local(recorded, fallback):
         parts = Path(recorded or "").parts
         if root.name in parts:
@@ -192,11 +199,28 @@ def _attempts(metadata: dict, root: Path) -> list[tuple[dict, Path]]:
             if not isinstance(retry, dict):
                 continue
             location = directory if retry_index == 0 else local(retry.get("run_dir"), directory / f"retry-{retry_index}")
-            result.append((retry, location))
+            validation_directory = location
+            if attempt.get("provider_attempts") and retry_index == len(retries) - 1:
+                # The harness validates once after provider retries, storing
+                # that report in the enclosing continuation's validation dir.
+                # Earlier retries must not receive this later measurement.
+                retry = {**retry, "validation": attempt.get("validation", {})}
+                validation_directory = directory
+            result.append((retry, location, validation_directory))
     return result
 
 
-def _prompt(metadata: dict, initial_events: list[Event], notes: list[str]) -> tuple[str, str]:
+def _prompt(metadata: dict, initial_events: list[Event], notes: list[str], root=None) -> tuple[str, str]:
+    saved = (metadata.get("state_capture") or {}).get("prompt")
+    if root is not None and isinstance(saved, dict) and saved.get("status") == "complete":
+        from agent_harness.source_capture import read_evidence
+        try:
+            raw = read_evidence(root, saved)
+            if saved["sha256"] != metadata.get("prompt_sha256"):
+                raise ValueError("Captured prompt does not match invocation metadata")
+            return raw.decode("utf-8"), "verified_captured_prompt"
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            notes.append("Captured prompt unavailable: " + str(exc))
     recorded, digest = metadata.get("prompt_file"), metadata.get("prompt_sha256")
     # Only a hash-verified prompt file is historical evidence. Config files change.
     if recorded and digest:
@@ -285,9 +309,14 @@ class Trajectory:
     notes: list[str] = field(default_factory=list)
 
 
-def read_run(root: Path, override: dict | None = None) -> list[Trajectory]:
+def read_run(root: Path, override: dict | None = None, *, aggregation="identity",
+             code_change_include=None, code_change_exclude=None, result_boundary=None, code_boundary=None) -> list[Trajectory]:
+    if override is not None and (result_boundary is not None or code_boundary is not None):
+        raise ValueError("Custom --boundaries cannot be combined with a boundary provider")
+    config = aggregation_config(aggregation, code_change_include, code_change_exclude)
     metadata = read_json(root / "metadata.json")
-    if metadata.get("status") not in {"completed", "nonzero_exit", "timeout", "interrupted", "launch_error", "agent_error"}:
+    if metadata.get("status") not in {"completed", "nonzero_exit", "timeout", "interrupted", "launch_error", "agent_error",
+                                      "validation_failed", "marker_not_found"}:
         raise ValueError("run is still active or not finalized; prepare after finalization")
     kind = metadata.get("adapter_kind")
     if kind not in {"claude", "codex", "opencode"}:
@@ -296,27 +325,46 @@ def read_run(root: Path, override: dict | None = None) -> list[Trajectory]:
     if not attempts:
         raise ValueError("no attempt metadata")
     segments, notes, seen = [], [], set()
-    texts, refs, session_ids = [], [], set()
-    current_session, prompt, prompt_source, current_identity = "", "", "", ""
+    texts, refs, session_ids, observations = [], [], set(), []
+    current_session, prompt, prompt_source = "", "", ""
     previous_attempt = metadata
+    previous_directory = root
+    segment_start_attempt = metadata
 
-    def finish(terminal: dict, final: bool):
-        nonlocal texts, refs, session_ids, current_identity
-        if len(texts) > 1:
+    def finish(terminal: dict, directory: Path, final: bool):
+        nonlocal texts, refs, session_ids, observations
+        if observations:
+            fragments, references = aggregate(observations, config, metadata.get("workspace_root", metadata.get("cwd", "")))
+            texts.extend(fragments)
+            refs.extend(references)
             run_id = root.name if not segments else f"{root.name}#segment-{len(segments) + 1}"
             boundary = boundaries(terminal, root.name, override) if final else default_boundaries(terminal)
             if not final and override is not None:
                 boundary = {key: [None] * len(override['code_features' if key in {'c0', 'cf'} else 'result_features'])
                             for key in ("c0", "r0", "cf", "rf")}
+            result_metadata = {}
+            code_metadata = {}
+            if code_boundary is not None:
+                boundary["c0"], boundary["cf"], code_metadata = code_boundary.load(
+                    root, segment_start_attempt, previous_attempt if final else terminal)
+            if result_boundary is not None:
+                # The root summary can include cumulative code statistics. A
+                # measured result belongs specifically to the endpoint attempt.
+                boundary["r0"], boundary["rf"], result_metadata = result_boundary.load(
+                    previous_attempt if final else terminal, root, directory)
             segments.append(Trajectory(run_id, root.name, texts, refs, boundary,
                 {"adapter_kind": kind, "model": metadata.get("model"),
                  "run_name": metadata.get("run_name"), "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                  "prompt_source": prompt_source, "session_ids": sorted(session_ids),
+                 "aggregation": config, "normalized_events": len(observations),
+                 **({"result_boundary": result_metadata} if result_metadata else {}),
+                 **({"code_boundary": code_metadata} if code_metadata else {}),
+                 "code_change_boundaries": sum(r["end_reason"] == "code_change" for r in references),
                  "task_key": (metadata.get("project_setup") or {}).get("archive_sha256", "") + ":" + hashlib.sha256(prompt.encode()).hexdigest()},
                 list(notes)))
-        texts, refs, session_ids, current_identity = [], [], set(), ""
+        texts, refs, session_ids, observations = [], [], set(), []
 
-    for attempt, directory in attempts:
+    for attempt, directory, validation_directory in attempts:
         if directory.is_symlink() or not directory.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"attempt directory is outside the saved run: {directory.name}")
         source = _source(attempt, directory, kind)
@@ -326,11 +374,12 @@ def read_run(root: Path, override: dict | None = None) -> list[Trajectory]:
         session = next((e.session for e in raw if e.session), "") or attempt.get("session_id_hint", "")
         fresh = bool(texts and session and current_session and session != current_session)
         if fresh:
-            finish(previous_attempt, False)
+            finish(previous_attempt, previous_directory, False)
             seen.clear()
         segment_start = not texts
         if segment_start:
-            prompt, prompt_source = _prompt(attempt, raw, notes)
+            segment_start_attempt = attempt
+            prompt, prompt_source = _prompt(attempt, raw, notes, root)
             if not prompt:
                 raise ValueError(f"missing historical prompt for {directory.name}")
             texts = ["[prompt]\n" + prompt]
@@ -340,7 +389,8 @@ def read_run(root: Path, override: dict | None = None) -> list[Trajectory]:
             current_session = session
         started = False
         for event in raw:
-            signature = (event.session, event.role, event.identity, hashlib.sha256(event.text.encode()).hexdigest())
+            signature = (event.session, event.role, event.identity,
+                         hashlib.sha256((event.text + _canonical(event.tools)).encode()).hexdigest())
             # Only deduplicate records with stable IDs. Repeated identical tool
             # output without identity can be a real, meaningful repeated action.
             if event.identity and signature in seen:
@@ -352,17 +402,11 @@ def read_run(root: Path, override: dict | None = None) -> list[Trajectory]:
                 started = True
             if segment_start and not started and event.role == "user":
                 continue
-            identity = (event.session + ":" + event.identity) if event.identity else ""
-            reference = {"role": event.role, "source": str(source.relative_to(root)), "line": event.line}
-            if event.role == "assistant" and identity and identity == current_identity:
-                texts[-1] += "\n[assistant]\n" + event.text
-                refs[-1].setdefault("additional_lines", []).append(event.line)
-            else:
-                texts.append(f"[{event.role}]\n{event.text}")
-                refs.append(reference)
-                current_identity = identity if event.role == "assistant" else ""
+            event.source = str(source.relative_to(root))
+            observations.append(event)
         previous_attempt = attempt
-    finish(metadata, True)
+        previous_directory = validation_directory
+    finish(metadata, previous_directory, True)
     if not segments:
         raise ValueError("no usable observations after the prompt")
     return segments

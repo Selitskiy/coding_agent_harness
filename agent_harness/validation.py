@@ -13,6 +13,7 @@ from pathlib import Path
 from .config import resolve_args, resolve_path
 from .launch import describe_launch, redact_configuration
 from .processes import ownership_environment, track_process
+from .numerical_summary import attach_validation_summary
 
 
 @dataclass
@@ -79,11 +80,11 @@ def _environment(spec: ValidationSpec) -> dict[str, str]:
     return env
 
 
-def _description(spec: ValidationSpec, env: dict[str, str]) -> dict:
+def _description(spec: ValidationSpec, env: dict[str, str], extra_overrides: dict | None = None) -> dict:
     return {"status": "planned", "cwd": str(spec.cwd), "timeout_seconds": spec.timeout_seconds,
             **describe_launch(spec.command, spec.cwd, Path(os.devnull), stdin_prompt=False,
                               prompt_arg_index=None, environment=env,
-                              overrides=dict(sorted({**spec.env, **ownership_environment()}.items())), unset=[])}
+                              overrides=dict(sorted({**spec.env, **ownership_environment(), **(extra_overrides or {})}.items())), unset=[])}
 
 
 def describe_validation(spec: ValidationSpec) -> dict:
@@ -110,11 +111,12 @@ def _stop_process_group(proc: subprocess.Popen) -> None:
 
 def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | None = None) -> dict:
     """Run one validator with separate logs, without reading an agent's output."""
-    env = _environment(spec)
-    result = _description(spec, env)
+    directory = (Path(attempt_dir) / "validation").resolve()
+    extra = {"AGENT_HARNESS_VALIDATION_DIR": str(directory)}
+    env = {**_environment(spec), **extra}
+    result = _description(spec, env, extra)
     if trigger is not None:
         result["trigger"] = trigger
-    directory = Path(attempt_dir) / "validation"
     stdout_file = directory / "stdout.txt"
     stderr_file = directory / "stderr.txt"
     result.update(stdout_file=str(stdout_file), stderr_file=str(stderr_file), exit_code=None)
@@ -122,6 +124,7 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
     proc = None
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (directory / "fastcalo-result.json").unlink(missing_ok=True)
         with stdout_file.open("wb") as stdout, stderr_file.open("wb") as stderr:
             proc = subprocess.Popen(spec.command, cwd=spec.cwd, env=env, stdin=subprocess.DEVNULL,
                                     stdout=stdout, stderr=stderr, start_new_session=True)
@@ -129,6 +132,8 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
             try:
                 code = proc.wait(timeout=spec.timeout_seconds)
                 result["status"] = "passed" if code == 0 else "failed"
+                if env.get("AGENT_HARNESS_STATE_CAPTURE") == "1":
+                    _stop_process_group(proc)
             except subprocess.TimeoutExpired:
                 result.update(status="timeout", error=f"Validation timed out after {spec.timeout_seconds} seconds")
                 _stop_process_group(proc)
@@ -143,6 +148,15 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
             _stop_process_group(proc)
     result.update(exit_code=proc.returncode if proc is not None else None,
                   duration_seconds=round(time.monotonic() - started, 3))
+    numerical_file = directory / "fastcalo-result.json"
+    if numerical_file.is_file():
+        try:
+            numerical = json.loads(numerical_file.read_text(encoding="utf-8"))
+            if isinstance(numerical, dict) and numerical.get("kind") == "fastcalo_cell_energy":
+                result.update(numerical_validation=numerical, numerical_validation_file=str(numerical_file))
+        except (OSError, ValueError) as exc:
+            result["numerical_validation_error"] = f"Unable to read numerical report: {exc}"
+    attach_validation_summary(result)
     try:
         (directory / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     except OSError as exc:

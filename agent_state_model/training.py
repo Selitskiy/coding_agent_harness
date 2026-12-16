@@ -11,6 +11,8 @@ import torch
 from torch import nn
 
 from .model import AgentStateModel, objective, per_run_mean
+from .result_boundaries import result_boundary_config
+from .code_boundaries import code_boundary_config
 
 
 def load_dataset(path: Path) -> dict:
@@ -74,13 +76,19 @@ def _log_transform(value):
     return value.sign() * torch.log1p(value.abs())
 
 
-def fit_scaler(samples: list[dict]) -> dict:
+def fit_scaler(samples: list[dict], *, code_transform="signed_log_standardize") -> dict:
+    if code_transform not in {"signed_log_standardize", "identity"}:
+        raise ValueError("Invalid code boundary transform")
     result = {}
     for modality, keys in (("code", ("c0", "cf")), ("result", ("r0", "rf"))):
         values = torch.stack([s[key] for s in samples for key in keys])
         mask = torch.stack([s[key + "_mask"] for s in samples for key in keys]) & torch.isfinite(values)
-        values = _log_transform(torch.where(mask, values, 0.))
         count = mask.sum(0)
+        if modality == "code" and code_transform == "identity":
+            result[modality] = {"mean": torch.zeros(values.shape[1]), "scale": torch.ones(values.shape[1]),
+                                "observed_count": count, "transform": "identity", "loss": "squared_l2"}
+            continue
+        values = _log_transform(torch.where(mask, values, 0.))
         mean = torch.where(mask, values, 0.).sum(0) / count.clamp_min(1)
         variance = torch.where(mask, (values - mean).square(), 0.).sum(0) / count.clamp_min(1)
         scale = variance.sqrt()
@@ -101,9 +109,12 @@ def collate(samples: list[dict], scaler: dict, device="cpu") -> dict:
         # Features absent throughout training must not reappear as validation targets.
         mask = (torch.stack([s[key + "_mask"] for s in samples]) & torch.isfinite(values)
                 & (stats["observed_count"] > 0))
-        values = _log_transform(torch.where(mask, values, 0.))
+        values = torch.where(mask, values, 0.)
+        if stats.get("transform") != "identity":
+            values = _log_transform(values)
         result[key] = torch.where(mask, (values - stats["mean"]) / stats["scale"], 0.).to(device)
         result[key + "_mask"] = mask.to(device)
+    result["code_loss"] = scaler["code"].get("loss", "mse")
     return result
 
 
@@ -114,7 +125,8 @@ def forward(model, batch):
 
 def loss_for(out, batch, weights, message_loss):
     return objective(out, batch["x"], batch["cf"], batch["rf"], **weights,
-                     message_loss=message_loss, cf_mask=batch["cf_mask"], rf_mask=batch["rf_mask"])
+                     message_loss=message_loss, cf_mask=batch["cf_mask"], rf_mask=batch["rf_mask"],
+                     code_loss=batch.get("code_loss", "mse"))
 
 
 def _batches(indices, batch_size):
@@ -157,6 +169,93 @@ def message_baselines(samples, training_indices, evaluation_indices, message_los
     return {key: value / len(evaluation_indices) for key, value in totals.items()} if evaluation_indices else None
 
 
+@torch.no_grad()
+def code_baseline(samples, indices, scaler, batch_size):
+    total, count = 0., 0
+    for group in _batches(indices, batch_size):
+        batch = collate([samples[i] for i in group], scaler)
+        mask = batch["c0_mask"] & batch["cf_mask"]
+        observed = int(mask.any(1).sum())
+        total += float(per_run_mean((batch["c0"] - batch["cf"]).square(), mask)) * observed
+        count += observed
+    return {"copy_c0": {"scaled_mse": total / count, "runs": count}} if count else None
+
+
+@torch.no_grad()
+def code_embedding_metrics(model, samples, indices, scaler, batch_size, device):
+    totals = {key: dict(squared_l2=0., cosine_similarity=0., prediction_norm=0., target_norm=0., runs=0, cosine_runs=0)
+              for key in ("model", "copy_c0")}
+    model.eval()
+    for group in _batches(indices, batch_size):
+        batch = collate([samples[i] for i in group], scaler, device)
+        for name, predicted in (("model", forward(model, batch)["cf"]), ("copy_c0", batch["c0"])):
+            mask = batch["cf_mask"] & (batch["c0_mask"] if name == "copy_c0" else True)
+            observed = mask.any(1)
+            count = int(observed.sum())
+            if not count:
+                continue
+            target = torch.where(mask, batch["cf"], 0.)
+            predicted = torch.where(mask, predicted, 0.)
+            prediction_norm, target_norm = predicted.norm(dim=1), target.norm(dim=1)
+            cosine_valid = mask.all(1) & (prediction_norm > 1e-12) & (target_norm > 1e-12)
+            metrics = totals[name]
+            metrics["runs"] += count
+            metrics["cosine_runs"] += int(cosine_valid.sum())
+            metrics["squared_l2"] += float((predicted - target).square().sum(1)[observed].sum())
+            metrics["prediction_norm"] += float(prediction_norm[observed].sum())
+            metrics["target_norm"] += float(target_norm[observed].sum())
+            metrics["cosine_similarity"] += float(nn.functional.cosine_similarity(predicted, target, dim=1)[cosine_valid].sum())
+    result = {}
+    for name, values in totals.items():
+        count, cosine_count = values["runs"], values["cosine_runs"]
+        result[name] = ({**{key: values[key] / count for key in ("squared_l2", "prediction_norm", "target_norm")},
+                         "cosine_similarity": values["cosine_similarity"] / cosine_count if cosine_count else None,
+                         "runs": count, "cosine_runs": cosine_count} if count else None)
+    return result
+
+
+@torch.no_grad()
+def result_prediction_metrics(model, samples, indices, scaler, batch_size, device, energy_count):
+    """Compare learned predictions with copying R0, with equal weight per run.
+
+    Both use the same masked, scaled MSE as the terminal objective. Energy-only
+    errors are additionally reported in the capture's original numerical units.
+    """
+    totals = {name: dict(scaled_mse=0., energy_mae=0., energy_mse=0., runs=0)
+              for name in ("model", "reference_baseline")}
+    model.eval()
+    stats = scaler["result"]
+    for group in _batches(indices, batch_size):
+        batch = collate([samples[i] for i in group], scaler, device)
+        predictions = {"model": forward(model, batch)["rf"], "reference_baseline": batch["r0"]}
+        for name, predicted in predictions.items():
+            mask = batch["rf_mask"] & (batch["r0_mask"] if name == "reference_baseline" else True)
+            count = int(mask.any(1).sum())
+            if not count:
+                continue
+            totals[name]["runs"] += count
+            totals[name]["scaled_mse"] += float(per_run_mean((predicted - batch["rf"]).square(), mask)) * count
+            predicted_log = (predicted[:, :energy_count].cpu().double() * stats["scale"][:energy_count]
+                             + stats["mean"][:energy_count])
+            raw_predicted = predicted_log.sign() * predicted_log.abs().expm1()
+            if name == "reference_baseline":
+                raw_predicted = torch.stack([samples[i]["r0"][:energy_count] for i in group]).double()
+            raw_target = torch.stack([samples[i]["rf"][:energy_count] for i in group]).double()
+            energy_mask = mask[:, :energy_count].cpu()
+            error = raw_predicted - raw_target
+            if not torch.isfinite(raw_predicted[energy_mask]).all():
+                raise ValueError("Nonfinite energy prediction after inverse boundary scaling")
+            totals[name]["energy_mae"] += float(per_run_mean(error.abs(), energy_mask)) * count
+            totals[name]["energy_mse"] += float(per_run_mean(error.square(), energy_mask)) * count
+    result = {}
+    for name, values in totals.items():
+        count = values["runs"]
+        result[name] = ({"runs": count, "scaled_mse": values["scaled_mse"] / count,
+                         "energy_mae": values["energy_mae"] / count,
+                         "energy_rmse": math.sqrt(values["energy_mse"] / count)} if count else None)
+    return result
+
+
 def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
           learning_rate=1e-3, seed=7, device="cpu", validation_fraction=.2,
           test_fraction=.2, split_by="run", init_mode="boundary", cell_type="gru",
@@ -175,7 +274,8 @@ def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
     samples = data["samples"]
     split = split_samples(samples, seed=seed, validation_fraction=validation_fraction,
                           test_fraction=test_fraction, split_by=split_by)
-    scaler = fit_scaler([samples[i] for i in split["train"]])
+    scaler = fit_scaler([samples[i] for i in split["train"]], code_transform=
+                        "identity" if code_boundary_config(data)["source"] == "source-embedding" else "signed_log_standardize")
     available = {"code": any(samples[i]["cf_mask"].any() for i in split["train"]),
                  "result": any(samples[i]["rf_mask"].any() for i in split["train"])}
     if not (weights["w_pred"] or weights["w_rec"] or weights["w_consistency"]
@@ -214,6 +314,9 @@ def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
             torch.save({"schema_version": 1, "model_state": model.state_dict(), "architecture": architecture,
                         "optimizer_state": optimizer.state_dict(), "epoch": epoch, "scaler": scaler,
                         "embedding": data["embedding"], "code_features": data["code_features"],
+                        "aggregation": data.get("aggregation"),
+                        "result_boundary": result_boundary_config(data),
+                        "code_boundary": code_boundary_config(data),
                         "result_features": data["result_features"], "split": split_ids,
                         "dataset_sha256": dataset_sha256, "seed": seed, "weights": weights,
                         "message_loss": message_loss, "torch_version": str(torch.__version__)}, output / "model.pt")
@@ -225,6 +328,19 @@ def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
                for key, indices in split.items()}
     metrics["message_baselines"] = {key: message_baselines(samples, split["train"], split[key], message_loss)
                                      for key in ("validation", "test")}
+    metrics["result_boundary"] = result_boundary_config(data)
+    metrics["code_boundary"] = code_boundary_config(data)
+    if metrics["code_boundary"]["source"] == "source-metrics":
+        metrics["code_baselines"] = {key: code_baseline(samples, indices, scaler, batch_size) for key, indices in split.items()}
+    elif metrics["code_boundary"]["source"] == "source-embedding":
+        metrics["code_prediction"] = {
+            key: code_embedding_metrics(model, samples, indices, scaler, batch_size, device) for key, indices in split.items()}
+        metrics["code_baselines"] = {key: {"copy_c0": value["copy_c0"]} for key, value in metrics["code_prediction"].items()}
+    if metrics["result_boundary"]["source"] == "fastcalo-cells":
+        metrics["result_prediction"] = {
+            key: result_prediction_metrics(model, samples, indices, scaler, batch_size, device,
+                                           len(metrics["result_boundary"]["cell_ids"]))
+            for key, indices in split.items()}
     metrics["best_epoch"] = best_epoch
     metrics["selection_split"] = "validation" if split["validation"] else "train"
     metrics["note"] = "Short-run predictive metrics do not establish recovery of the original agent's internal state."
@@ -239,6 +355,17 @@ def export_states(data: dict, checkpoint: Path, output: Path, *, device="cpu", t
     for key in ("embedding", "code_features", "result_features"):
         if saved[key] != data[key]:
             raise ValueError(f"Checkpoint and dataset have incompatible {key}")
+    if saved.get("aggregation") != data.get("aggregation"):
+        raise ValueError("Checkpoint and dataset have incompatible aggregation; prepare and train with the same mode and filters")
+    saved_result, data_result = result_boundary_config(saved), result_boundary_config(data)
+    saved_code, data_code = code_boundary_config(saved), code_boundary_config(data)
+    if ({"source-metrics", "source-embedding"} & {saved_code["source"], data_code["source"]}) and saved_code != data_code:
+        raise ValueError("Checkpoint and dataset have incompatible code_boundary schema, reference or extractor; prepare and retrain")
+    # Old custom-vector checkpoints had no source tag. Preserve their existing
+    # named-feature compatibility while requiring an exact FastCalo goal match.
+    if ("fastcalo-cells" in {saved_result["source"], data_result["source"]}
+            and saved_result != data_result):
+        raise ValueError("Checkpoint and dataset have incompatible result_boundary configuration or reference hash; prepare and retrain")
     model = AgentStateModel(**saved["architecture"]).to(device)
     model.load_state_dict(saved["model_state"])
     model.eval()
@@ -251,6 +378,9 @@ def export_states(data: dict, checkpoint: Path, output: Path, *, device="cpu", t
                              "prediction_error": (out["pred"][0] - b["x"][0, 1:]).square().mean(-1).cpu(),
                              "provenance": sample["provenance"], "metadata": sample["metadata"]})
     result = {"schema_version": 1, "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+              "aggregation": data.get("aggregation"),
+              "result_boundary": result_boundary_config(data),
+              "code_boundary": code_boundary_config(data),
               "trajectories": trajectories}
     output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(result, output)

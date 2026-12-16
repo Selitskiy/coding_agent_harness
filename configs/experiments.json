@@ -4,7 +4,7 @@
     "results_dir": "./results",
     "allow_web_search": false,
     "allow_mcp_servers": true,
-    "blocked_paths": ["/home/sselitski/coding_agent_harness/results"],
+    "blocked_paths": ["/home/sselitski/coding_agent_harness/results","/home/sselitski/FCS-GPU-Cuda"],
     "timeout_seconds": 28800,
     "unsupported_policy": "warn"
   },
@@ -30,7 +30,7 @@
       },
       "inference": {
         "reasoning_effort": "max",
-        "context_window": 516000,
+        "context_window": 512000,
         "auto_compact_tokens": 400000,
         "max_output_tokens": 65539
       }
@@ -101,13 +101,20 @@
     {
       "name": "fastcalo-claude",
       "agent": "claude",
-      "model": "muse-spark-open",
+      "model": "inkling-2-small",
       "initial_project_tarball": "~/FCS-GPU-Cuda.tar",
       "sandbox_dir": "~/CodeExp",
       "metrics_subdirectories": {
         "FastCaloSimAnalyzer": "FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src"
       },
       "metrics_loc_exclude": [],
+      "state_capture": {
+        "enabled": true,
+        "source_scope": "FastCaloSimAnalyzer",
+        "code_reference_dir": "~/FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src",
+        "result_reference_file": "./validation/fastcalo_reference_seed42.json",
+        "capture_prompts": true
+      },
       "prompt_file": "./configs/prompts/FastCaloSym_OpenMP_prompt.txt",
       "continue_prompt_file": "./configs/prompts/FastCaloSym_OpenMP_continue_prompt.txt",
       "successful_marker": "All Tests Complete",

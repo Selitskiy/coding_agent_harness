@@ -1,7 +1,15 @@
 
 [state-model]
 torch>=2.4
+numpy>=1.26
 
 [state-model-semantic]
 torch>=2.4
+numpy>=1.26
 sentence-transformers>=3
+
+[state-model-visualization]
+torch>=2.4
+numpy>=1.26
+plotly>=5.24
+matplotlib>=3.8

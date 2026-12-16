@@ -134,7 +134,7 @@ def per_run_mean(values, mask):
 
 
 def objective(out, x, cf, rf, *, w_pred=1., w_rec=0., w_code=0., w_result=0.,
-              w_consistency=0., message_loss='mse', cf_mask=None, rf_mask=None):
+              w_consistency=0., message_loss='mse', cf_mask=None, rf_mask=None, code_loss='mse'):
     """Set weights to ablate Variant 1, Variant 2, combined, and boundaries.
     Missing boundary components are excluded, rather than supervised as zeros.
     """
@@ -146,13 +146,20 @@ def objective(out, x, cf, rf, *, w_pred=1., w_rec=0., w_code=0., w_result=0.,
         if message_loss == 'mse':
             return (a - b).square().mean(-1)
         raise ValueError('Invalid message_loss')
-    def boundary_dist(prediction, target, available):
+    def boundary_dist(prediction, target, available, reduction='mse'):
         available = torch.isfinite(target) if available is None else available.bool() & torch.isfinite(target)
         safe_target = torch.where(available, target, 0.)
-        return per_run_mean((prediction - safe_target).square(), available)
+        errors = (prediction - safe_target).square()
+        if reduction == 'squared_l2':
+            observed = available.any(1)
+            per_run = torch.where(available, errors, 0.).sum(1)
+            return per_run.sum() / observed.sum().clamp_min(1)
+        if reduction != 'mse':
+            raise ValueError('Invalid code_loss')
+        return per_run_mean(errors, available)
     losses = dict(pred=per_run_mean(dist(out['pred'], target), mask),
                   rec=per_run_mean(dist(out['rec'], target), mask),
-                  code=boundary_dist(out['cf'], cf, cf_mask),
+                  code=boundary_dist(out['cf'], cf, cf_mask, code_loss),
                   result=boundary_dist(out['rf'], rf, rf_mask),
                   consistency=per_run_mean((out['prior'] - out['h'][:, 1:].detach()).square().mean(-1), mask))
     weights = dict(pred=w_pred, rec=w_rec, code=w_code, result=w_result,

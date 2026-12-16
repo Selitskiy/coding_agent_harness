@@ -5,6 +5,13 @@ Summary: Run Claude Code, Codex, OpenCode and arbitrary CLIs from declarative JS
 Requires-Python: >=3.10
 Provides-Extra: state-model
 Requires-Dist: torch>=2.4; extra == "state-model"
+Requires-Dist: numpy>=1.26; extra == "state-model"
 Provides-Extra: state-model-semantic
 Requires-Dist: torch>=2.4; extra == "state-model-semantic"
+Requires-Dist: numpy>=1.26; extra == "state-model-semantic"
 Requires-Dist: sentence-transformers>=3; extra == "state-model-semantic"
+Provides-Extra: state-model-visualization
+Requires-Dist: torch>=2.4; extra == "state-model-visualization"
+Requires-Dist: numpy>=1.26; extra == "state-model-visualization"
+Requires-Dist: plotly>=5.24; extra == "state-model-visualization"
+Requires-Dist: matplotlib>=3.8; extra == "state-model-visualization"

@@ -22,6 +22,7 @@ from .processes import ProcessCleanupError, ProcessRun
 from .reporting import configuration_summary
 from .retrospective import ASSESSMENT_BASIS
 from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary
+from .numerical_summary import final_openmp_summary
 from .runner import (TaskInterrupted, conditional_success_reason, execute, provider_error,
                      recovery_validation_passed)
 
@@ -154,6 +155,20 @@ def _print_task_status(result: dict, *, file=None) -> None:
         for stream in ("stdout", "stderr"):
             if validation.get(f"{stream}_file"):
                 print(f"  Validation {stream}: {validation[f'{stream}_file']}", file=file)
+    numerical = final_openmp_summary(result)
+    if numerical is not None:
+        print(f"  OpenMP numerical validation: {numerical['status'].upper()}", file=file)
+        error = numerical["maximum_absolute_error"]
+        if numerical["coverage"] == "unavailable":
+            print("  OpenMP maximum absolute error: unavailable (" + numerical["reason"] + ")", file=file)
+        else:
+            partial = "; partial: matched reference cells only" if numerical["coverage"] == "partial" else ""
+            print(f"  OpenMP maximum absolute error: {error:.10g} (tolerance: {numerical['absolute_tolerance']:.10g}{partial})", file=file)
+        def count(key):
+            value = numerical[key]
+            return str(value) if value is not None else "unknown"
+        print(f"  OpenMP reference cells: matched={count('matched_cell_ids')}/{count('expected_cells')}, "
+              f"missing={count('missing_cell_count')}, unexpected={count('unexpected_cell_count')}", file=file)
     outcome, reason = _task_outcome(result)
     label = {"passed": "SUCCESS", "conditional_success": "Conditional Success",
              "failed": "FAILURE", "unverified": "UNVERIFIED"}[outcome]

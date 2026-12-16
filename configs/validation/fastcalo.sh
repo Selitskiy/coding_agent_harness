@@ -21,6 +21,14 @@ require_tool() {
     [[ "$1" == /* && -f "$1" && -x "$1" ]] || fail "required tool is unavailable: $1"
 }
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+checker=$script_dir/../../agent_harness/fastcalo_validation.py
+reference=${AGENT_HARNESS_RESULT_REFERENCE_FILE:-$script_dir/fastcalo_reference_seed42.json}
+probe_source=$script_dir/fastcalo_capture.cxx
+python_command=$(command -v python3) || fail "python3 is unavailable"
+env_command=$(command -v env) || fail "env is unavailable"
+[[ -r "$checker" && -r "$reference" && -r "$probe_source" ]] || fail "numerical validator resources are unavailable"
+
 project_dir=${FASTCALO_PROJECT_DIR:-$PWD}
 if [[ -z ${FASTCALO_PROJECT_DIR:-} && -d "$project_dir/FCS-GPU-Cuda" ]]; then
     project_dir=$project_dir/FCS-GPU-Cuda
@@ -38,10 +46,22 @@ timeout_command=$(command -v timeout) || fail "timeout is unavailable"
 export FCS_DATAPATH=${FCS_DATAPATH:-${HOME:?}/FastCaloSimInputs}
 [[ -d "$FCS_DATAPATH" ]] || fail "FCS_DATAPATH directory is unavailable: $FCS_DATAPATH"
 
-runtime_logs=$(mktemp -d "${TMPDIR:-/tmp}/fastcalo-validation.XXXXXX")
-trap 'rm -rf -- "$runtime_logs"' EXIT
+if [[ -n ${AGENT_HARNESS_VALIDATION_DIR:-} ]]; then
+    mkdir -p -- "$AGENT_HARNESS_VALIDATION_DIR"
+    runtime_logs=$(mktemp -d "$AGENT_HARNESS_VALIDATION_DIR/fastcalo.XXXXXX")
+    summary_file=$AGENT_HARNESS_VALIDATION_DIR/fastcalo-result.json
+else
+    runtime_logs=$(mktemp -d "${TMPDIR:-/tmp}/fastcalo-validation.XXXXXX")
+    summary_file=$runtime_logs/fastcalo-result.json
+fi
+runtime_logs=$(cd -- "$runtime_logs" && pwd -P)
+cp -- "$reference" "$runtime_logs/reference.json"
+cp -- "$probe_source" "$runtime_logs/fastcalo_capture.cxx"
+reference=$runtime_logs/reference.json
+printf 'FastCalo validation artifacts: %s\n' "$runtime_logs"
 
 run_mode() (
+    set -euo pipefail
     # ROOT and each build's setup must not leak into the other backend.
     local mode=$1 gpu=$2 omp=$3
     local build_dir=$project_dir/build_$mode cache cmake cxx root_setup library_dir install_dir binary
@@ -87,6 +107,11 @@ run_mode() (
     [[ ${gpu^^} == "$(cache_value ENABLE_GPU "$cache" | tr '[:lower:]' '[:upper:]')" ]] || fail "build_$mode did not enable the requested GPU backend"
     [[ ${omp^^} == "$(cache_value ENABLE_OMPGPU "$cache" | tr '[:lower:]' '[:upper:]')" ]] || fail "build_$mode did not select the requested OpenMP backend"
     "$cmake" --build "$build_dir" --parallel "$jobs" --target runTFCSSimulation
+    local probe=$runtime_logs/$mode-capture.so
+    "$cxx" -std=c++17 -shared -fPIC -pthread \
+        -I"$source_dir/FastCaloGpu/FastCaloGpu" \
+        "$runtime_logs/fastcalo_capture.cxx" -o "$probe" -ldl
+    [[ -s "$probe" ]] || fail "could not compile $mode cell observer"
     library_dir=$(cache_value CMAKE_LIBRARY_OUTPUT_DIRECTORY "$cache")
     [[ "$library_dir" == "$build_dir/"*/lib ]] || fail "unexpected build_$mode library output directory: $library_dir"
     install_dir=${library_dir%/lib}
@@ -104,19 +129,30 @@ run_mode() (
         unset OMP_TARGET_OFFLOAD
     fi
     printf '\n=== FastCalo %s: run one event ===\n' "$mode"
-    # Check this process's output only; build logs or prior output cannot pass.
+    local token capture=$runtime_logs/$mode-cells.jsonl
+    token=$("$python_command" -I -c 'import secrets; print(secrets.token_hex(16))')
+    # Only the simulation preloads the observer; timeout/tee/helper processes do not.
     local -a statuses
     set +e
-    "$timeout_command" --foreground --kill-after=5s "$run_timeout" "$binary" \
+    "$timeout_command" --foreground --kill-after=5s "$run_timeout" "$env_command" \
+        "LD_PRELOAD=$probe" "FASTCALO_CAPTURE_PATH=$capture" \
+        "FASTCALO_CAPTURE_TOKEN=$token" "FASTCALO_CAPTURE_BACKEND=$mode" "$binary" \
         --nEvents 1 --seed 42 --debug 1 --pdgId 11 --energy 65536 --etaMin 0.2 \
         2>&1 | tee "$runtime_logs/$mode.log"
     statuses=("${PIPESTATUS[@]}")
     set -e
-    [[ ${statuses[0]} == 0 ]] || fail "$mode simulation exited with status ${statuses[0]}"
-    [[ ${statuses[1]} == 0 ]] || fail "could not capture $mode simulation output"
-    grep -Fxq 'Test Complete' "$runtime_logs/$mode.log" || fail "$mode simulation did not print Test Complete"
+    "$python_command" -I "$checker" check --reference "$reference" --capture "$capture" \
+        --backend "$mode" --token "$token" --process-exit "${statuses[0]}" --log-exit "${statuses[1]}" \
+        --report "$runtime_logs/$mode-comparison.json"
 )
 
+set +e
 run_mode cuda ON OFF
+cuda_status=$?
 run_mode omp OFF ON
+omp_status=$?
+set -e
+"$python_command" -I "$checker" summarize --directory "$runtime_logs" --report "$summary_file" \
+    --cuda-exit "$cuda_status" --omp-exit "$omp_status"
 printf '\nFastCalo validation passed: CUDA and mandatory OpenMP simulations completed.\n'
+printf 'Both cell maps match the 46-cell reference with absolute energy tolerance 0.01.\n'

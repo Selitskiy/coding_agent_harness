@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 
 from .data import CODE_FEATURES, RESULT_FEATURES, discover, load_boundary_file, read_run
+from .code_changes import aggregation_config
+from .fragments import new_preparation, write_message_fragments
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,25 +27,66 @@ def _positive(value):
 def prepare(args) -> dict:
     import torch
     from .embeddings import HashEncoder, SentenceEncoder
+    from .result_boundaries import DEFAULT_REFERENCE, FastCaloResultBoundary
 
     torch.set_num_threads(args.threads)
+    if args.result_boundary_source == "fastcalo-cells" and args.boundaries:
+        raise ValueError("--result-boundary-source fastcalo-cells cannot be combined with --boundaries")
+    if args.result_reference and args.result_boundary_source != "fastcalo-cells":
+        raise ValueError("--result-reference requires --result-boundary-source fastcalo-cells")
+    if args.code_boundary_source != "changes" and args.boundaries:
+        raise ValueError("Source code boundary providers cannot be combined with --boundaries")
+    if args.code_initial_source != "reference" and args.code_boundary_source == "changes":
+        raise ValueError("--code-initial-source requires a source code boundary provider")
+    if args.code_embedding_model and args.code_boundary_source != "source-embedding":
+        raise ValueError("--code-embedding-model requires --code-boundary-source source-embedding")
+    if args.code_embedding_revision and not args.code_embedding_model:
+        raise ValueError("--code-embedding-revision requires --code-embedding-model")
+    code_boundary = None
+    if args.code_boundary_source != "changes":
+        from .code_boundaries import CodeBoundary
+        if args.code_boundary_source == "source-embedding":
+            from .source_embeddings import SourceEmbedding
+            extractor = SourceEmbedding(model=args.code_embedding_model, revision=args.code_embedding_revision,
+                dimension=args.code_embedding_dim, chunk_tokens=args.code_chunk_tokens,
+                batch_size=args.code_embedding_batch_size, device=args.device, allow_download=args.allow_download)
+            code_boundary = CodeBoundary(args.code_initial_source, extractor=extractor, source="source-embedding")
+        else:
+            code_boundary = CodeBoundary(args.code_initial_source)
+    result_boundary = (FastCaloResultBoundary(args.result_reference or DEFAULT_REFERENCE)
+                       if args.result_boundary_source == "fastcalo-cells" else None)
     override = load_boundary_file(args.boundaries)
+    result_config = (result_boundary.config if result_boundary else
+                     {"version": 1, "source": "custom" if override else "status"})
+    aggregation = aggregation_config(args.aggregation, args.code_change_include, args.code_change_exclude)
     encoder = (SentenceEncoder(args.embedding_model, revision=args.embedding_revision,
                                local_files_only=not args.allow_download,
                                batch_size=args.embedding_batch_size, device=args.device)
                if args.embedding_model else HashEncoder(args.embedding_dim))
     samples, skipped, adapters = [], [], Counter()
+    preparation = new_preparation()
+    fragment_exports = []
     selected_runs = 0
     for root in discover(args.results_dir.resolve(), args.run):
         if args.limit_runs and selected_runs >= args.limit_runs:
             break
+        previous_code_config = dict(code_boundary.config) if code_boundary else None
         try:
-            trajectories = read_run(root, override)
+            if args.adapter and json.loads((root / "metadata.json").read_text()).get("adapter_kind") not in args.adapter:
+                continue
+            trajectories = read_run(root, override, aggregation=args.aggregation,
+                                    code_change_include=args.code_change_include,
+                                    code_change_exclude=args.code_change_exclude,
+                                    result_boundary=result_boundary, code_boundary=code_boundary)
         except (OSError, ValueError, TypeError, KeyError) as exc:
+            if code_boundary is not None:
+                code_boundary.config.clear()
+                code_boundary.config.update(previous_code_config)
             skipped.append({"run_id": root.name, "reason": str(exc)})
             continue
         if args.adapter and trajectories[0].metadata["adapter_kind"] not in args.adapter:
             continue
+        run_samples = []
         for trajectory in trajectories:
             truncated = bool(args.max_exchanges and len(trajectory.texts) > args.max_exchanges + 1)
             texts = trajectory.texts[:args.max_exchanges + 1] if truncated else trajectory.texts
@@ -58,28 +101,59 @@ def prepare(args) -> dict:
                 sample[key + "_mask"] = torch.tensor(mask, dtype=torch.bool)
             if truncated:
                 sample["notes"].append("Prefix truncated explicitly; terminal supervision disabled for this sample")
-            samples.append(sample)
+            run_samples.append(sample)
             adapters[trajectory.metadata["adapter_kind"]] += 1
+        exported = write_message_fragments(root, trajectories, [len(s["x"]) for s in run_samples],
+                                           preparation, encoder.config)
+        fragment_exports.append(exported)
+        for sample, entry in zip(run_samples, exported["trajectories"]):
+            sample["metadata"]["message_fragments"] = {
+                "preparation_id": preparation["id"],
+                "file": exported["file"],
+                "manifest_file": exported["manifest_file"],
+                "sha256": exported["sha256"],
+                "first_line": entry["first_line"],
+                "observations": entry["observations"],
+                "embedded_observations": entry["embedded_observations"],
+            }
+        samples.extend(run_samples)
         selected_runs += 1
-        print(f"prepared {root.name}: {sum(len(t.texts) for t in trajectories)} observations", flush=True)
+        print(f"prepared {root.name}: {sum(len(t.texts) for t in trajectories)} observations; "
+              f"fragments: {exported['file']}", flush=True)
     if not samples:
         reasons = "; ".join(row["reason"] for row in skipped[:3])
         raise ValueError("No usable runs found" + (f": {reasons}" if reasons else ""))
-    data = {"schema_version": 1, "embedding": encoder.config, "samples": samples,
-            "code_features": override["code_features"] if override else CODE_FEATURES,
-            "result_features": override["result_features"] if override else RESULT_FEATURES,
+    data = {"schema_version": 1, "embedding": encoder.config, "aggregation": aggregation, "samples": samples,
+            "code_features": code_boundary.features if code_boundary else (override["code_features"] if override else CODE_FEATURES),
+            "code_boundary": code_boundary.config if code_boundary else {"version": 1, "source": "custom" if override else "changes"},
+            "result_features": result_boundary.features if result_boundary else (override["result_features"] if override else RESULT_FEATURES),
+            "result_boundary": result_config,
             "results_dir": str(args.results_dir.resolve()),
-            "boundary_source": str(args.boundaries.resolve()) if override else "logged_change_and_validation_proxies",
+            "boundary_source": (str(args.boundaries.resolve()) if override else
+                                f"{args.code_boundary_source}+{args.result_boundary_source}" if code_boundary else
+                                "logged_code_changes_and_fastcalo_cells" if result_boundary else "logged_change_and_validation_proxies"),
+            "preparation": preparation, "fragment_exports": fragment_exports,
             "skipped": skipped}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(data, args.output)
     summary = {"schema_version": 1, "dataset": str(args.output), "runs": selected_runs,
                "trajectories": len(samples), "adapters": dict(adapters), "embedding": encoder.config,
+               "aggregation": aggregation,
+               "result_boundary": result_config,
+               "code_boundary": data["code_boundary"],
+               "code_boundary_availability": {key: sum(bool(s[key + "_mask"].any()) for s in samples) for key in ("c0", "cf")},
+               "result_boundary_availability": dict(Counter(
+                   "available" if s["rf_mask"].any() else
+                   "prefix_truncated" if s["metadata"]["truncated"] else
+                   s["metadata"].get("result_boundary", {}).get("rf_unavailable_reason", "no_observed_result")
+                   for s in samples)),
+               "code_change_boundaries": sum(s["metadata"]["code_change_boundaries"] for s in samples),
                "observations": sum(len(s["x"]) for s in samples),
                "truncated_trajectories": sum(s["metadata"]["truncated"] for s in samples),
                "boundary_observed_components": {key: sum(int(s[key + "_mask"].sum()) for s in samples)
                                                    for key in ("c0", "r0", "cf", "rf")},
                "code_features": data["code_features"], "result_features": data["result_features"],
+               "preparation": preparation, "fragment_exports": fragment_exports,
                "skipped": skipped, "note": "Hash embeddings are a lexical baseline; log-derived states are predictive abstractions."}
     args.output.with_suffix(".json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
@@ -88,14 +162,33 @@ def prepare(args) -> dict:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train a shared agent-state estimator from saved harness results")
     commands = p.add_subparsers(dest="command", required=True)
-    prep = commands.add_parser("prepare", help="Read saved results and cache frozen message embeddings")
+    prep = commands.add_parser("prepare", help="Read saved results, export fresh text fragments, and cache frozen message embeddings")
     prep.add_argument("--results-dir", type=Path, default=ROOT / "results")
     prep.add_argument("--output", type=Path, default=ARTIFACTS / "dataset.pt")
     prep.add_argument("--run", action="append", help="Run-folder glob; repeat to select multiple patterns")
     prep.add_argument("--adapter", action="append", choices=("claude", "codex", "opencode"))
+    prep.add_argument("--aggregation", choices=("none", "identity", "code-change"), default="identity",
+                      help="m_i unit: one normalized event, adjacent same-role/identity records (default), or events through an edit result")
+    prep.add_argument("--code-change-include", action="append", metavar="GLOB",
+                      help="Code-change mode: replace default source/config filename globs; repeat for multiple patterns")
+    prep.add_argument("--code-change-exclude", action="append", metavar="GLOB",
+                      help="Code-change mode: replace default temporary/build path exclusions; repeat (use an empty string for none)")
     prep.add_argument("--limit-runs", type=_positive)
     prep.add_argument("--max-exchanges", type=_positive, help="Explicit prefix limit; disables terminal targets for truncated runs")
     prep.add_argument("--boundaries", type=Path, help="Optional JSON with named numerical C0/R0/Cf/Rf vectors")
+    prep.add_argument("--code-boundary-source", choices=("changes", "source-metrics", "source-embedding"), default="changes",
+                      help="Code vectors: change statistics (default), source metrics, or frozen source-text embeddings")
+    prep.add_argument("--code-initial-source", choices=("reference", "segment-start"), default="reference",
+                      help="Source C0: original reference (default), or actual code at this segment's start")
+    prep.add_argument("--code-embedding-model", help="source-embedding: frozen local Sentence Transformer path/ID; omit for case-sensitive code hashing")
+    prep.add_argument("--code-embedding-revision", help="Pin the semantic code encoder revision")
+    prep.add_argument("--code-embedding-dim", type=_positive, default=256, help="Code-hash dimension; semantic models use their native dimension")
+    prep.add_argument("--code-chunk-tokens", type=_positive, default=512, help="Maximum code-encoder input tokens including filename prefix and special tokens")
+    prep.add_argument("--code-embedding-batch-size", type=_positive, default=32)
+    prep.add_argument("--result-boundary-source", choices=("status", "fastcalo-cells"), default="status",
+                      help="Result vectors: saved status proxies (default), or reference R0 and captured OpenMP cell-map Rf")
+    prep.add_argument("--result-reference", type=Path,
+                      help="fastcalo-cells reference JSON; default: configs/validation/fastcalo_reference_seed42.json")
     prep.add_argument("--embedding-dim", type=_positive, default=128, help="Offline hash-baseline dimension")
     prep.add_argument("--embedding-model", help="Use a frozen Sentence Transformer model instead of feature hashing")
     prep.add_argument("--embedding-revision", help="Pin the semantic encoder to a model revision")
@@ -136,7 +229,7 @@ def parser() -> argparse.ArgumentParser:
     compare.add_argument("second", help="Second run ID")
     compare.add_argument("--states", type=Path, default=ARTIFACTS / "states.pt")
     compare.add_argument("--max-points", type=_positive, default=512, help="Bound DTW cost by explicitly resampling long paths")
-    visual = commands.add_parser("visualize", help="Plot shared PCA trajectories and prediction-error timelines")
+    visual = commands.add_parser("visualize", help="Plot shared PCA trajectories, prediction errors and aligned pair distances")
     visual.add_argument("--states", type=Path, default=ARTIFACTS / "states.pt")
     visual.add_argument("--output", type=Path, default=ARTIFACTS / "trajectories.html",
                         help="Standalone .html or static .png, .svg, .pdf; also writes full coordinates and projection metadata")
@@ -145,6 +238,12 @@ def parser() -> argparse.ArgumentParser:
     visual.add_argument("--max-points", type=_positive, default=512,
                         help="Display limit per run; PCA and CSV retain all states")
     visual.add_argument("--time-axis", choices=("observation", "progress"), default="observation")
+    visual.add_argument("--distance-alignment", choices=("progress", "dtw", "index", "none"),
+                        help="Distance curve: default progress for exactly two trajectories, otherwise none; dtw also adds a correspondence heatmap")
+    visual.add_argument("--distance-points", type=_positive, default=201,
+                        help="Common interpolation-grid size for progress distance (default 201)")
+    visual.add_argument("--dtw-max-points", type=_positive, default=512,
+                        help="Independent DTW input limit per run; sampled endpoints retained (default 512)")
     visual.add_argument("--results-dir", type=Path, default=ROOT / "results",
                         help="Results tree for local source-log links in HTML")
     visual.add_argument("--title", default="Agent-state trajectories")
@@ -179,7 +278,9 @@ def main(argv=None) -> int:
             result = visualize_states(args.states, args.output, run_ids=args.run_ids,
                                       max_points=args.max_points, time_axis=args.time_axis,
                                       results_dir=args.results_dir, title=args.title,
-                                      dpi=args.dpi, threads=args.threads)
+                                      dpi=args.dpi, threads=args.threads,
+                                      distance_alignment=args.distance_alignment,
+                                      distance_points=args.distance_points, dtw_max_points=args.dtw_max_points)
         else:
             from .model import smoke_test
             smoke_test()
