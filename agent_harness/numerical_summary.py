@@ -77,6 +77,11 @@ def openmp_summary(validation, *, expected=False):
         return summary
     backends = report.get("backends")
     row = backends.get("omp") if isinstance(backends, dict) else None
+    if isinstance(row, dict) and isinstance(row.get("calls"), list):
+        # This legacy summary is explicitly scoped to the 46-cell measurement.
+        row = next((r for r in row["calls"] if isinstance(r, dict) and r.get("call_index") == 0), None)
+        if row is None and report.get("fidelity_calls") == [2]:
+            return None
     if not isinstance(row, dict) or row.get("kind") != KIND or row.get("backend") != "omp" or row.get("schema_version") != 1:
         summary["reason"] = "No valid OpenMP comparison report"
         return summary

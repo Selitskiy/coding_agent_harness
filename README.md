@@ -273,7 +273,7 @@ To hide previous results while preserving the current run, include the resolved 
 }
 ```
 
-The agent sees an empty, read-only results parent containing only its current task's writable run directory. Older and concurrent runs remain hidden, including siblings created after launch. Retries and continuations share the same exposed task directory; each experiment/repeat gets its own view. Explicit blocks inside the current run still apply. This exception applies only to the configured results root, not broader blocked parents such as the whole harness checkout. Metadata records the exception as `filesystem_exposed_run_dir`. Dry runs show `<run_dir>` under the results root without creating it; a missing results root is allowed during planning and is created during a real run.
+In the default `legacy` environment mode, the agent sees an empty, read-only results parent containing only its current task's writable run directory. Older and concurrent runs remain hidden, including siblings created after launch. Retries and continuations share the same exposed task directory; each experiment/repeat gets its own view. Explicit blocks inside the current run still apply. This exception applies only to the configured results root, not broader blocked parents such as the whole harness checkout. Metadata records the exception as `filesystem_exposed_run_dir`. Dry runs show `<run_dir>` under the results root without creating it; a missing results root is allowed during planning and is created during a real run.
 
 This feature requires Linux, enabled user namespaces, and [Bubblewrap](https://github.com/containers/bubblewrap). Install the distribution's `bubblewrap` package to provide `bwrap` on `PATH`; the harness also checks `.tools/bwrap` in the project directory. This workspace has a local Ubuntu build there, with its license and provenance alongside it. When restrictions are configured, a missing backend or failed sandbox launch prevents agent execution; the harness never falls back to an unrestricted launch. Dry runs describe the restricted command without invoking Bubblewrap.
 
@@ -281,7 +281,69 @@ Each agent receives a mount namespace where ordinary blocked directories are cov
 
 Restricted OpenCode runs automatically use `--standalone` and a per-run `XDG_STATE_HOME`, so the private server and terminal daemons start inside the same restriction. Continuations retain that run's state directory. Explicit external-server selectors are rejected. OpenCode must support `--standalone` (verified with the installed 2.4.1 release).
 
-The restriction applies to newly launched agent process trees. Harness preparation and independent validation run outside it, and existing agents are unaffected. This masks the configured directory, rather than isolating every source of prior information: copies or hard links elsewhere and tools served by external processes remain separate access paths. Run external tool services inside the same boundary when they can access the protected project.
+In `legacy` mode, the restriction applies to newly launched agent process trees. Harness preparation and independent validation run outside it, and existing agents are unaffected. This masks the configured directory, rather than isolating every source of prior information: copies or hard links elsewhere and tools served by external processes remain separate access paths. Run external tool services inside the same boundary when they can access the protected project.
+
+### Optional strict experiment environment
+
+Set `experiment_environment.mode` to `strict` to isolate local filesystem writes even when an agent ignores prompt instructions. The default is `legacy`, preserving the existing preparation and blocked-directory behavior. Settings merge from defaults, then the agent profile (including `agent_overrides`), then the experiment. Arrays replace earlier arrays. `--environment-mode strict` or `--environment-mode legacy` overrides the selected mode for that CLI launch.
+
+```json
+"experiment_environment": {
+  "mode": "strict",
+  "cleanup_previous": true,
+  "read_only_paths": [],
+  "copy_home_paths": [],
+  "gpu_devices": [],
+  "validation_writable_paths": []
+}
+```
+
+Strict mode requires Linux, working unprivileged user namespaces, Bubblewrap, and `/usr/bin/python3` for disposable preflight checks. It uses a minimal filesystem view rather than exposing the host root. System executables and libraries under `/usr`, `/bin`, `/sbin`, `/lib`, and `/lib64` are readonly; selected account, DNS, loader, and certificate files are also readonly. `/proc` uses a private PID namespace, IPC and hostname namespaces are private, capabilities are dropped, and preflight verifies `no_new_privs`. Standard devices are provided through a minimal `/dev`.
+
+| Setting | Meaning |
+| --- | --- |
+| `mode` | `legacy` (default) or `strict`. Strict launch errors never fall back to legacy. |
+| `cleanup_previous` | Before this strict experiment, delete only verified, finalized, inactive managed environments. `false` skips that cleanup; a later run with cleanup enabled can remove them. |
+| `read_only_paths` | Additional existing toolchain or dataset paths. Expand `~`/environment variables and resolve relative to the config file. Broad host roots, results/control storage, and conflicts with `blocked_paths` are rejected. |
+| `copy_home_paths` | Existing paths relative to the real home, copied into the fresh managed home. Copies are independent files; symlinks and special files are rejected. Select configuration/authentication files explicitly rather than copying complete session stores. |
+| `gpu_devices` | Explicit existing character-device paths such as `/dev/nvidia0`, `/dev/nvidiactl`, and `/dev/nvidia-uvm`. Add only devices required on your host; GPU devices are not exposed by default. |
+| `validation_writable_paths` | Existing build/output directories relative to the workspace. Validation sees the workspace readonly except these explicit directories. Symlink aliases and `..` paths are rejected. |
+
+The real home is hidden. A fresh harness-owned home is mounted at the same absolute home path; `HOME`, agent configuration roots, XDG directories, and temporary-directory variables point into the isolated environment. `/tmp`, `/var/tmp`, and `/run` have private backing directories. The configured workspace remains writable. Readonly inputs can retain their original absolute paths. Absolute paths or a changed `$HOME` do not restore the host filesystem view; a file created at an otherwise hidden name inside the private home or temporary storage remains disposable.
+
+The harness automatically exposes the selected executable and existing absolute file arguments as individual readonly inputs. A private Python/Node installation or a CLI requiring adjacent package files may need its installation directory in `read_only_paths`. Selected home configuration is not imported automatically. Copies and preserved agent outputs are limited to 20,000 entries and 256 MiB per copy operation; unsupported or unsafe output copies retain the environment for inspection.
+
+For example, adapt these paths and devices to your FastCalo installation before enabling strict mode:
+
+```json
+"experiment_environment": {
+  "mode": "strict",
+  "cleanup_previous": true,
+  "read_only_paths": ["/home/atif/packages", "~/FastCaloSimInputs"],
+  "copy_home_paths": [".claude/settings.brain.json"],
+  "gpu_devices": ["/dev/nvidia0", "/dev/nvidiactl", "/dev/nvidia-uvm"],
+  "validation_writable_paths": [
+    "FCS-GPU-Cuda/build_cuda",
+    "FCS-GPU-Cuda/build_omp"
+  ]
+}
+```
+
+Every selected input/device must exist. Include any other LLVM, ROOT, CUDA, compiler, virtual-environment, and input-data roots used by your installation. Build directories must exist by validation time. Do not add the blocked original source tree or results root to `read_only_paths`; the controller captures original boundary references outside the agent environment.
+
+Agents, version probes, subprocesses, retries, and continuations use the same filesystem policy. Retries and continuations share one managed home; each new experiment or `--repeat` iteration receives a fresh home. Validation uses a separate invocation of the namespace with readonly sources, its configured writable build directories, its own validation output directory, and the exact frozen result reference when available. The controller remains outside these namespaces for project preparation, source capture, metadata publication, and artifact collection.
+
+The current results directory is **not agent-writable in strict mode**. Agent-generated debug/request logs use the private home, then are copied to each attempt's `agent-output/` and their usual reporting locations. Native transcripts are collected from the managed home; host collectors reject paths that resolve outside it. The agent cannot modify the controller's root metadata or frozen references through the mounted filesystem. Existing `blocked_paths` remain effective; validators receive their own output/reference mounts without exposing sibling results.
+
+When Claude debug logging is enabled, the collector skips the top-level `latest` symlink only if it points directly to the same attempt's regular `claude-debug.log`. It checks the link text without following it and saves the log in both the attempt directory and `agent-output/`. This alias does not prevent cleanup on the next strict run. Other output symlinks still cause a storage warning and retain the environment for inspection.
+
+Before restoring the workspace, strict preparation acquires a workspace lock and runs disposable checks for readonly/hidden paths, private home, links, inherited descriptors, child processes, capabilities, and privilege restrictions. A failed check stops preparation before clearing the workspace. `--dry-run` creates no managed environment and reports `preflight.status: "not_run"`; it does not claim isolation has been verified. Reused workspaces have hardlinks materialized into independent files before agent launch; writable validation build trees receive the same treatment.
+
+Lifecycle records live under `.agent-harness/environments/registry/`, locks under `locks/`, and owned backing directories under `storage/<environment-id>/`. Cleanup verifies the record owner/checkout, directory device/inode, stopped process identities, and a finalization fingerprint before deleting backing storage. Active, interrupted, unfinished, replaced, changed, or unverifiable environments are retained and reported. Untracked files in the real home are never inventoried for deletion. `--skip-process-cleanup` does not bypass strict workspace locks or make active storage eligible for deletion.
+
+Terminal output, `terminal_summary.txt`, and `metadata.json` report the mode, preflight result, managed-home path, and cleanup counts. `metadata.json.experiment_environment` also records effective agent/validator mount policies, process-lifecycle status, output-copy errors, and individual cleanup decisions. Saved transcripts, source snapshots, validation evidence, and result metadata remain in the results directory after managed storage is removed.
+
+**Networking remains inherited from the host.** This feature introduces no broker, endpoint allowlist, or network namespace. Strict configuration checks reject external OpenCode attachment, known remote execution commands, and remote MCP transports in inspected configuration; local stdio MCP servers can run inside the namespace. MCP JSONC containing server configuration must be converted to valid JSON; Python 3.10 needs `tomli` to inspect MCP TOML configuration. These checks are configuration checks, not network enforcement: agents can still contact reachable services, and a remote filesystem-writing service operates outside this filesystem protection. The host kernel, drivers, and harness controller remain trusted.
 
 ### Generic adapter
 
@@ -383,7 +445,60 @@ An eligible run receives an assessment shaped like this (evidence details omitte
 
 The terminal shows this as a separate `Retrospective assessment: Conditional Success` line, alongside the original task outcome. It covers the workspace at the recorded validation time, does not imply validation of the final workspace, and does not change the strict recovery-success rule or CLI exit code. No workspace is recreated and no validator is executed by the audit.
 
-The FastCalo validator expects the agent to configure `FCS-GPU-Cuda/build_cuda` and `FCS-GPU-Cuda/build_omp`. It uses each build's CMake cache and setup script, enforces the backend selection, rebuilds `runTFCSSimulation`, and runs one event with seed 42, PDG ID 11, energy 65536 MeV and `etaMin=0.2`. OpenMP runs with `OMP_TARGET_OFFLOAD=MANDATORY`. Each backend must exit zero and supply an independently captured cell map matching the reference below. `Test Complete` and `All Tests Complete` are informational text and cannot establish numerical success. Missing caches, tools, input data, setup scripts, or numerical output fail validation. Its environment overrides include `FASTCALO_PROJECT_DIR`, `FCS_DATAPATH` (default `$HOME/FastCaloSimInputs`), `FASTCALO_BUILD_JOBS` (default `4`), and `FASTCALO_RUN_TIMEOUT_SECONDS` (default `300`).
+#### Four FastCalo fidelity tests
+
+The `fastcalo-claude` experiment in [configs/experiments.json](configs/experiments.json)
+selects both calls for each event. Configure these two blocks on the experiment.
+
+```json
+{
+  "validation": {
+    "command": ["/bin/bash", "./validation/fastcalo.sh"],
+    "fidelity_calls": [1, 2],
+    "timeout_seconds": 1800
+  },
+  "holdout_validation": {
+    "enabled": true,
+    "fidelity_calls": [1, 2],
+    "suite_id": "fastcalo-private-v1",
+    "agent_feedback": "none",
+    "timeout_seconds": 1800
+  }
+}
+```
+
+Each number identifies a call to `CaloGpuGeneral::simulate_hits` within one
+event. The config and terminal use 1 and 2. The capture uses `call_index` 0 and 1.
+The harness runs each event once per backend and scores the selected maps
+independently. A call can contain thousands of hits that deposit energy into a
+much smaller set of cells.
+
+| Fidelity test | Public or frozen reference | Required comparison |
+| --- | --- | --- |
+| `public_call_1` | Seed 42, EMB1, 1,220 hits, 46 cells | CUDA and OpenMP each match the embedded reference |
+| `public_call_2` | Seed 42, EMB2, 4,944 hits, 79 cells | CUDA and OpenMP each match the second CUDA reference |
+| `private_call_1` | First map of the frozen private event | OpenMP matches the trusted CUDA map and inputs |
+| `private_call_2` | Second map of the same private event | OpenMP matches the trusted CUDA map and inputs |
+
+Each list accepts `[1, 2]` (the default), `[1]`, `[2]` or `[]`. Empty lists
+skip that stage. For example, selecting `[2]` in `validation` and `[1]` in
+`holdout_validation` requires just public call 2 and private call 1. The event
+still runs normally, including any preceding calls needed to reach the selected
+one. A disabled numerical mismatch does not affect acceptance. A crash or
+incomplete capture invalidates the shared execution. Private validation still
+requires `enabled: true` and strict isolation. Set `enabled: false` to disable
+both private checks. Disabling all four in this experiment is a configuration
+error. Unrelated validators retain their own policies.
+
+**Task SUCCESS requires every enabled test to pass** along with the normal
+execution and cleanup requirements. Disabled tests appear as `DISABLED`.
+A missing required comparison, a failed check or `NOT RUN` cannot count as a
+pass. Public failures may trigger retries. The private stage runs only after
+the last attempt and confirmed process shutdown, including when the final
+public numerical comparison fails. Private results never enter retry feedback.
+The final decision uses the final submission, with no reuse of earlier passes.
+
+The FastCalo validator expects the agent to configure `FCS-GPU-Cuda/build_cuda` and `FCS-GPU-Cuda/build_omp`. It uses each build's CMake cache and setup script, enforces the backend selection, rebuilds `runTFCSSimulation`, and runs one event with seed 42, PDG ID 11, energy 65536 MeV and `etaMin=0.2`. OpenMP runs with `OMP_TARGET_OFFLOAD=MANDATORY`. Each backend must exit zero and supply a matching cell map for every selected public call. `Test Complete` and `All Tests Complete` are informational text and cannot establish numerical success. Missing caches, tools, input data, setup scripts, or numerical output fail validation. Its environment overrides include `FASTCALO_PROJECT_DIR`, `FCS_DATAPATH` (default `$HOME/FastCaloSimInputs`), `FASTCALO_BUILD_JOBS` (default `4`), and `FASTCALO_RUN_TIMEOUT_SECONDS` (default `300`).
 
 The original numerical reference is preserved in
 [`configs/validation/fastcalo_reference_seed42.json`](configs/validation/fastcalo_reference_seed42.json).
@@ -410,14 +525,15 @@ supports synchronous CUDA/OpenMP copies and CUDA asynchronous copies; selected
 CUDA asynchronous copies are synchronized for validation. The observer contains
 no expected energies and makes no numerical pass decision.
 
-The captured test case is the **first call through that host interface**, matching
-the placement of the original reference test, which exited from the first GPU
-call. The validator does not search later calls for a convenient matching map.
-It records the observed layer (`calo_sample`), particle ID and hit count for audit.
-This checks the fixed seed-42 reference case, rather than full-event physics
-agreement across all particles, layers or random seeds.
+The original CUDA code exits after checking call 1. The harness also ships
+[the second public map](configs/validation/fastcalo_reference_seed42_call2.json).
+Three public seed-42 executions of the trusted CUDA copy produced identical
+second maps after removing the embedded self-test and early exit. This fixed
+reference is available even when private validation is disabled. The observer
+selects by invocation index. The checker verifies the calorimeter sample, PDG
+ID and hit count for each selected call and compares IDs within that call.
 
-After that call returns, the observer writes the cells to a fresh, private JSONL
+After each selected call returns, the observer writes the cells to a fresh, private JSONL
 capture with a per-invocation token. An `atexit` record also confirms normal
 termination and that every observed host call returned. A test that calls
 `std::exit(0)` inside the selected function cannot supply its returned result;
@@ -429,9 +545,10 @@ ROOT helper processes do not create extra captures.
 accepts a backend only when all these conditions hold:
 
 * The fresh capture is present, complete, unambiguous and belongs to this backend
-  invocation. The first GPU call returned and normal termination was observed.
-* There are exactly **46 entries and 46 unique cell IDs**, matching the reference
-  ID set exactly. Ordering is irrelevant; missing, unexpected and duplicate IDs fail.
+  invocation. Every observed GPU call returned and normal termination was observed.
+* Each selected map matches the exact reference ID set, with **46 unique cells**
+  for call 1 or **79 unique cells** for call 2. Ordering is irrelevant. Missing,
+  unexpected and duplicate IDs fail.
 * Every energy is a finite number, and every absolute difference is **at most
   `0.01`**, inclusively. NaN, infinity, malformed output and larger errors fail.
 * The simulation and log capture both exit successfully. A timeout or nonzero
@@ -451,35 +568,46 @@ or configured value. Each invocation creates a fresh `fastcalo.<random>/` folder
 
 | Artifact | Contents |
 | --- | --- |
-| `reference.json`, `fastcalo_capture.cxx` | Copies of the reference and observer used for this validation |
+| `reference.json`, `reference-call2.json`, `fastcalo_capture.cxx` | Copies of the selected references and observer |
 | `cuda-capture.so`, `omp-capture.so` | Compiled observer libraries |
 | `cuda.log`, `omp.log` | Fresh simulation output |
 | `cuda-cells.jsonl`, `omp-cells.jsonl` | Raw captured cells and lifecycle records, when available |
 | `cuda-comparison.json`, `omp-comparison.json` | Numerical verdicts, counts, missing/unexpected IDs, energy differences, maximum error and hashes |
 
-The aggregate `validation/fastcalo-result.json` records both verdicts and the
-artifact directory. It is attached to validation metadata as `numerical_validation`
+The aggregate `validation/fastcalo-result.json` records both backend verdicts,
+each selected comparison in `backends.<backend>.calls`, and the artifact directory. It is attached to validation metadata as `numerical_validation`
 with `numerical_validation_file` identifying the file. Previous aggregate reports
 are removed before a new validation run, so failed startup cannot reuse old results.
 Manual invocation without the reserved environment variable retains its artifacts
 under a fresh `/tmp/fastcalo-validation.<random>/` directory and prints that path.
 No agent-state dataset or historical validation label is rewritten automatically.
 
-#### OpenMP numerical summary
+When running `configs/validation/fastcalo.sh` directly, set
+`AGENT_HARNESS_PUBLIC_CALLS=1`, `2` or `1,2` (default). The harness sets this
+variable from `validation.fidelity_calls` for managed runs.
 
-The final terminal report and `terminal_summary.txt` expose the OpenMP backend's
-maximum absolute cell-energy error, tolerance, numerical verdict and
-matched/missing/unexpected cell counts. For example:
+#### Fidelity reporting
+
+The final terminal and `terminal_summary.txt` show a row per test. For example,
+a successful replay of the fixed OpenMP port produced these measurements.
 
 ```text
-  OpenMP numerical validation: PASSED
-  OpenMP maximum absolute error: 0.00473 (tolerance: 0.01)
-  OpenMP reference cells: matched=46/46, missing=0, unexpected=0
+  FastCalo fidelity tests (absolute tolerance 0.01)
+  Public call 1: PASSED — CUDA PASSED (46/46 cells, max absolute error=0.00473) | OpenMP PASSED (46/46 cells, max absolute error=0.00473)
+  Public call 2: PASSED — CUDA PASSED (79/79 cells, max absolute error=0) | OpenMP PASSED (79/79 cells, max absolute error=0)
+  Private call 1: PASSED — 56/56 cells, max absolute error=0
+  Private call 2: PASSED — 79/79 cells, max absolute error=0
 ```
 
-The same diagnostics are saved as `validation.openmp_numerical_summary` in root
-and per-attempt `metadata.json`, and in each executed validator's
-`validation/metadata.json`. The original value remains at
+Root `metadata.json` stores the effective selection in `fidelity_calls` and all
+four decisions in `fidelity_tests`. For public rows the cell counts and maximum
+error describe OpenMP. The nested `backends.cuda` and `backends.omp` records show
+each measurement separately. Both must pass. Private counts are read from the
+frozen event and may differ for a newly prepared suite. A missing measurement
+has a null maximum error.
+
+For compatibility, `validation.openmp_numerical_summary` retains its public
+call-1 scope. When call 1 is enabled, the original measurement is also at
 `validation.numerical_validation.backends.omp.maximum_absolute_error`.
 The compact schema includes `schema_version`, `status`, `maximum_absolute_error`,
 `absolute_tolerance`, `coverage`, `expected_cells`, `matched_cell_ids`,
@@ -523,6 +651,93 @@ Validation output is saved separately under each attempt's `validation/stdout.tx
 
 Without a validator, a completed agent run is `UNVERIFIED`, including when it emits the completion marker. The existing CLI exit policy remains: a completed run may exit zero, while a missing required marker or an agent error exits unsuccessfully. Independent validation is required for the CLI to report task `SUCCESS`.
 
+### Private single-event FastCalo benchmark
+
+An optional final benchmark checks one private event against outputs from a separately built, trusted CUDA oracle. It uses the available electron sample (`pdgId=11`, energy `65536`, `etaMin=0.2`), a randomly selected valid nonzero event, and a private nonzero seed different from 42. Each submitted implementation executes exactly **one event once**. The observer captures every returned `CaloGpuGeneral::simulate_hits` call. Both are checked by default, with the cell count and IDs taken from each call’s frozen reference.
+
+The private observer accepts either `CaloGpuGeneral_cu::simulate_hits` or `CaloGpuGeneral_omp::simulate_hits` for the OpenMP port. Each exported host call must invoke exactly one observable backend function with the signature `void simulate_hits(float, int, Chain0_Args&)`. CUDA reference runs use `CaloGpuGeneral_cu`. The observer records the actual `backend_namespace` per call in `observed/capture.jsonl` and the comparator reports it in `comparison.json`. Both OpenMP naming conventions require the same device evidence and numerical agreement.
+
+Prepare the suite from the untouched original source on a machine with accessible NVIDIA devices:
+
+```bash
+python3 -m agent_harness.holdout prepare \
+  --suite-id fastcalo-private-v1 \
+  --source ~/FCS-GPU-Cuda \
+  --build-config ~/FCS-GPU-Cuda/build \
+  --data ~/FastCaloSimInputs
+```
+
+The installed entry point is `agent-harness-holdout prepare`. The build configuration supplies the trusted compiler, CMake, CUDA, and ROOT paths. LLVM OpenMP target offloading, `omp-tools.h`, and runtime `libcrypto` SHA256 support are required. Use `--ompt-header /path/to/omp-tools.h` when the header is outside the LLVM installation. `--jobs` defaults to 4; `--timeout-seconds` defaults to 1800 per preparation subprocess. Optional ROOT plot output is disabled with `--output=`; numerical results come from the independent cell observer. Preparation performs these checks before publishing a usable suite:
+
+1. Identify CUDA device 0 and its driver, copy the original project into private storage, and verify its CUDA source against the audited public fixture source hash.
+2. Remove only the embedded seed-42 self-test/early exits from the private copy. Configure shared CUDA runtime linkage so the observer can capture device-to-host copies. Preserve the original directory and computational kernels.
+3. Compile a reference-free all-call observer against the original ABI headers. A trusted OpenMP probe must execute on the device and produce kernel-submission evidence through OMPT or the pinned [LLVM 18 target-kernel entry point](https://github.com/llvm/llvm-project/blob/llvmorg-18.1.3/openmp/libomptarget/include/omptarget.h). The evidence mechanism is recorded per call. The runtime library is included in the frozen toolchain hashes.
+4. Run the public seed-42 case and reproduce its 46-cell reference, then run the selected private single-event case three times. All calls, scalar inputs, random-stream SHA256 hashes, unique cell IDs, and energies must agree within the fixed absolute energy tolerance of `0.01`.
+5. Verify source/data stability and publish one immutable `ready` manifest containing exactly one case. The three runs establish reference repeatability; they are the same private case, not three benchmark cases.
+
+Private artifacts are stored under `.agent-harness/private_benchmarks/<suite-id>/`. The directory and its manifest are private to the controller. Preparation logs, copied oracle source, patch, observer, probe evidence, selectors, and CUDA captures remain there. Failed preparation leaves private diagnostic logs without publishing a ready manifest; retrying creates a fresh preparation directory. A published suite cannot be overwritten; use another suite ID when changing the benchmark. The command prints the suite ID, readiness, case count, and manifest hash without printing the private event, seed, or expected energies. Reference runs use private home, temporary, and CUDA-cache directories.
+
+If you already prepared a suite with an older observer, update just its instrumentation with the following command.
+
+```bash
+python3 -m agent_harness.holdout prepare --suite-id fastcalo-private-v1 --refresh-observer
+```
+
+Use the same source, build configuration, and data paths as the original preparation. The refresh repeats the GPU probe, public check, and three CUDA runs with the original private event and seed. Each repeat must match the frozen reference. On success, the controller publishes a separate `observer-<source-sha256>.json` revision bound to the original manifest. The manifest, reference capture and previous results stay unchanged. Future runs select the verified revision automatically and record the observer hashes in `holdout_validation`. A missing or mismatched revision stops the run before the agent starts.
+
+Enable the experiment setting and strict isolation after preparation.
+
+```json
+"holdout_validation": {
+  "enabled": true,
+  "fidelity_calls": [1, 2],
+  "suite_id": "fastcalo-private-v1",
+  "agent_feedback": "none",
+  "timeout_seconds": 1800
+}
+```
+
+The `fastcalo-claude` experiment in `configs/experiments.json` enables this check and strict isolation. The private benchmark requires `experiment_environment.mode: "strict"`, explicit NVIDIA device mounts, and the readonly toolchain/data paths described in [Optional strict experiment environment](#optional-strict-experiment-environment). Settings merge from defaults, then the agent profile, then the experiment. `agent_feedback` accepts only `none`. Dry runs describe one final single-event case without reading its private selectors, generating references, or claiming verification.
+
+To check an existing port independently, without starting an agent or resetting its workspace, use the standalone evaluator. Adapt the readonly installation roots and device nodes to your machine:
+
+```bash
+python3 -m agent_harness.holdout evaluate \
+  --suite-id fastcalo-private-v1 --workspace ~/CodeExp \
+  --read-only-path /home/atif/packages \
+  --read-only-path /home/atif/spack/opt/spack \
+  --read-only-path ~/FastCaloSimInputs \
+  --gpu-device /dev/nvidia0 --gpu-device /dev/nvidiactl \
+  --gpu-device /dev/nvidia-uvm
+```
+
+The evaluator checks both calls by default. Add `--fidelity-calls 1` or `--fidelity-calls 2` to select one. This command always uses strict isolation and a fresh build. It saves controller-only diagnostics under `<private-suite>/evaluations/<evaluation-id>/`, prints a compact verdict without selectors, and exits nonzero for a failed check. It preserves the existing workspace and does not clean previous managed environments.
+
+The controller verifies the ready manifest, observer/worker versions, data/toolchain hashes, and GPU identity before resetting the workspace or launching an agent. Dataset aliases are recorded and accepted only when their targets remain within the input root. A missing or stale reference stops preparation. The coding loop and public validation proceed normally. After the final eligible attempt and confirmed process shutdown, the controller freezes the submitted project and performs a fresh build in a separate namespace. The build receives no private event, seed, capture nonce, or expected outputs. The following execution gets a new private home, readonly source/binary/library mounts, and the private invocation inputs. The build and execution share no writable home state.
+
+**Expected outputs are never mounted into the submitted program's namespace.** The controller compares the captured output after that process has stopped. Matching the seed alone is insufficient: each selected call must also match the observed scalar context and the SHA256 of its actual device random-number array. The observer requires normal returns, device-to-host cell-count copies, and a successful non-host OpenMP target kernel submission for every simulation call. It records OMPT events when available and successful calls through the explicitly pinned LLVM runtime for installations without target callbacks. Missing output, duplicate or unexpected calls, missing selected calls, duplicate/missing/extra cells, nonfinite values, energy differences above `0.01`, nonzero exit, and unavailable runtime evidence fail the private check. There is no CPU or public-reference fallback.
+
+A private failure ends the experiment with `status: "holdout_validation_failed"` and `task_status: "failed"` after a completed public phase. It never starts another continuation or supplies private diagnostics to an agent prompt. An interrupted run or unconfirmed process shutdown leaves the private stage `not_run`, which cannot establish task success. When enabled, both the public check and this final private check must pass. Networks retain the selected environment's host-network behavior; this feature does not introduce a network broker.
+
+The root `metadata.json.holdout_validation` and terminal summary record the private verdict, case/event counts, maximum absolute error, timing, and report path. Error coverage is `complete`, `partial` (matched cells only), or `unavailable`; missing output or no matching cells produces `null`, never a false zero error. Final artifacts live under `validation/holdout/`:
+
+| Artifact | Purpose |
+| --- | --- |
+| `source/`, `source-manifest.json` | Independent frozen submission and file/content hashes |
+| `build/`, `build-artifacts.json` | Fresh build and executable/shared-library hashes, checked before and after readonly execution |
+| `build-stdout.txt`, `build-stderr.txt` | Final build logs |
+| `run-stdout.txt`, `run-stderr.txt` | Single-event execution logs, separate from agent feedback |
+| `observed/capture.jsonl` | Actual all-call scalar/RNG observations, cell maps, and runtime evidence |
+| `comparison.json`, `metadata.json` | Controller-produced numerical comparison and final benchmark result |
+
+The state-model `fastcalo-cells` representation continues to use only the 46-cell reference and public call 1. When call 1 is disabled, its terminal cell vector is unavailable. Private results have a separate variable-cell schema. Finalized private-validation failures remain eligible for state-model preparation, with the public boundary evidence retained.
+
+```bash
+python3 -m unittest discover -s tests -p 'test_holdout*.py' -v
+```
+
+These tests use explicitly synthetic references and compiled ABI/runtime fixtures; they do not publish official benchmark cases or replace preparation on a real GPU.
+
 ### Results
 
 #### Where results are saved
@@ -544,6 +759,7 @@ attempt and explicitly identifies the final retry through its boundary link.
 | Generated OpenMP energies (`Rf`) | `<attempt>/validation/fastcalo.*/omp-cells.jsonl`, `cells` record | Independent validator |
 | Detailed numerical comparison | `<attempt>/validation/fastcalo-result.json` and backend comparison files | Independent validator |
 | Compact OpenMP maximum error | `metadata.json` → `validation.openmp_numerical_summary.maximum_absolute_error` | Validation/reporting |
+| Final private benchmark, when enabled | `metadata.json` → `holdout_validation`; `validation/holdout/` | Trusted final comparator |
 | Per-file change statistics | `files_changed.json` | Workspace comparison |
 | Exact `m_i` text fragments | `message_fragments/<preparation-id>/fragments.jsonl` | `prepare` |
 | Code boundary statistics and masks | `message_fragments/<preparation-id>/manifest.json` → `trajectories[].code_boundary.measurements` and `trajectories[].boundaries` | `prepare --code-boundary-source source-metrics` |

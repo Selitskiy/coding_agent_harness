@@ -93,9 +93,18 @@ if os.environ.get('VALIDATOR_NO_CELLS') != mode:
     if os.environ.get('VALIDATOR_SEVEN_CELLS') == mode:
         cells = cells[:7]
     token = os.environ['FASTCALO_CAPTURE_TOKEN']
-    records = [dict(type='capture_start', schema_version=1, backend=mode, token=token, pid=os.getpid()),
-               dict(type='cells', call_index=0, calo_sample=1, pdg_id=11, nhits=1220, count=len(cells), cells=cells),
-               dict(type='capture_end', token=token, calls=1, returned_calls=1)]
+    calls = os.environ['FASTCALO_CAPTURE_CALLS'].split(',')
+    records = [dict(type='capture_start', schema_version=2 if '2' in calls else 1,
+                    backend=mode, token=token, pid=os.getpid())]
+    if '1' in calls:
+        records.append(dict(type='cells', call_index=0, calo_sample=1, pdg_id=11, nhits=1220, count=len(cells), cells=cells))
+    if '2' in calls and os.environ.get('VALIDATOR_MISSING_SECOND') != mode:
+        second = pathlib.Path(os.environ['VALIDATOR_REFERENCE']).with_name('fastcalo_reference_seed42_call2.json')
+        cells = json.loads(second.read_text())['cells']
+        if os.environ.get('VALIDATOR_BAD_SECOND') == mode:
+            cells[0]['energy'] += 1
+        records.append(dict(type='cells', call_index=1, calo_sample=2, pdg_id=11, nhits=4944, count=len(cells), cells=cells))
+    records.append(dict(type='capture_end', token=token, calls=2, returned_calls=2))
     if os.environ.get('VALIDATOR_NO_FOOTER') == mode:
         records.pop()
     pathlib.Path(os.environ['FASTCALO_CAPTURE_PATH']).write_text(''.join(json.dumps(r) + '\\n' for r in records))
@@ -211,6 +220,25 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
         report = json.loads((self.root / "validation/fastcalo-result.json").read_text())
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["backends"]["omp"]["actual_cells"], 46)
+        for backend in report["backends"].values():
+            self.assertEqual([r["matched_cell_ids"] for r in backend["calls"]], [46, 79])
+
+    def test_second_call_fails_independently_for_either_backend(self):
+        for backend in ("cuda", "omp"):
+            for option in ("VALIDATOR_BAD_SECOND", "VALIDATOR_MISSING_SECOND"):
+                with self.subTest(backend=backend, option=option):
+                    result = self.validate(**{option: backend})
+                    self.assertNotEqual(result.returncode, 0)
+                    report = json.loads((self.root / "validation/fastcalo-result.json").read_text())
+                    self.assertEqual([r["status"] for r in report["backends"][backend]["calls"]],
+                                     ["passed", "failed"])
+
+    def test_only_requested_call_is_scored(self):
+        for calls, option in (("1", "VALIDATOR_BAD_SECOND"), ("2", "VALIDATOR_BAD_ENERGY")):
+            result = self.validate(AGENT_HARNESS_PUBLIC_CALLS=calls, **{option: "omp"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((self.root / "validation/fastcalo-result.json").read_text())
+            self.assertEqual([r["call_index"] for r in report["backends"]["omp"]["calls"]], [int(calls)-1])
 
     def test_seven_cells_and_premature_exit_cannot_pass(self):
         for option in ("VALIDATOR_SEVEN_CELLS", "VALIDATOR_NO_FOOTER"):

@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 
 from .config import deep_merge, resolve_agent
 from .launch import redact_configuration
 from .search_policy import resolve_allow_mcp_servers, resolve_allow_web_search
+from .experiment_environment import resolve_environment
+from .holdout import resolve_holdout
 
 
 AGENT_PARAMETER_KEYS = (
@@ -36,6 +39,11 @@ def configuration_summary(config: dict, exp: dict) -> dict:
         "requested_inference": inference,
         "agent_parameters": {key: agent[key] for key in AGENT_PARAMETER_KEYS if key in agent},
     }
+    if any("experiment_environment" in owner for owner in (defaults, agent, exp)):
+        environment = resolve_environment(config, exp, Path.cwd())
+        summary["experiment_environment"] = {"mode": environment["mode"], "network": "host"}
+    if any("holdout_validation" in owner for owner in (defaults, agent, exp)):
+        summary["holdout_validation_policy"] = resolve_holdout(config, exp)
     allow_web_search = resolve_allow_web_search(config, exp)
     if allow_web_search is not None:
         summary["allow_web_search"] = allow_web_search

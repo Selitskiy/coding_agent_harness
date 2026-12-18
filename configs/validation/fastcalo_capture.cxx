@@ -17,6 +17,7 @@ pid_t owner = 0;
 char token[33] = {};
 char backend[8] = {};
 unsigned long calls = 0, returned = 0;
+bool selected_calls[2] = {true, false};
 struct Context {
   Chain0_Args* args;
   bool selected;
@@ -56,19 +57,25 @@ __attribute__((constructor)) void start() {
     fatal("missing or invalid capture configuration");
   std::strcpy(token, nonce);
   std::strcpy(backend, mode);
+  if (const char* selection = std::getenv("FASTCALO_CAPTURE_CALLS")) {
+    if (!std::strcmp(selection, "2")) selected_calls[0] = false;
+    else if (std::strcmp(selection, "1") && std::strcmp(selection, "1,2")) fatal("invalid public call selection");
+    selected_calls[1] = std::strcmp(selection, "1") != 0;
+  }
   owner = getpid();
   int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) fatal("capture output must be a fresh file");
   output = fdopen(fd, "w");
   if (!output) fatal("cannot open capture stream");
-  std::fprintf(output, "{\"type\":\"capture_start\",\"schema_version\":1,\"backend\":\"%s\",\"token\":\"%s\",\"pid\":%ld}\n",
-               backend, token, static_cast<long>(owner));
+  std::fprintf(output, "{\"type\":\"capture_start\",\"schema_version\":%d,\"backend\":\"%s\",\"token\":\"%s\",\"pid\":%ld}\n",
+               selected_calls[1] ? 2 : 1, backend, token, static_cast<long>(owner));
   if (std::fflush(output) != 0 || std::atexit(finish) != 0) fatal("cannot initialize capture");
   // ROOT may launch helper programs. They must not preload another observer.
   unsetenv("LD_PRELOAD");
   unsetenv("FASTCALO_CAPTURE_PATH");
   unsetenv("FASTCALO_CAPTURE_TOKEN");
   unsetenv("FASTCALO_CAPTURE_BACKEND");
+  unsetenv("FASTCALO_CAPTURE_CALLS");
 }
 
 void observe_count(void* dst, const void* src, size_t bytes) {
@@ -123,7 +130,7 @@ void simulate_hits(float energy, int nhits, Chain0_Args& args) {
   if (!output) fatal("GPU call after capture finalization");
   unsigned long index = calls++;
   pthread_mutex_unlock(&lock);
-  Context context{&args, index == 0};
+  Context context{&args, index < 2 && selected_calls[index]};
   Context* previous = active;
   active = &context;
   real(energy, nhits, args);
@@ -133,10 +140,10 @@ void simulate_hits(float energy, int nhits, Chain0_Args& args) {
   if (context.selected) {
     if (!context.count_observed || context.count < 0 || context.count > 1000000 ||
         static_cast<unsigned>(context.count) > args.maxhitct || !args.hitcells_E_h) {
-      std::fprintf(output, "{\"type\":\"capture_error\",\"reason\":\"missing or invalid device-to-host cell count\"}\n");
+      std::fprintf(output, "{\"type\":\"capture_error\",\"call_index\":%lu,\"reason\":\"missing or invalid device-to-host cell count\"}\n", index);
     } else {
-      std::fprintf(output, "{\"type\":\"cells\",\"call_index\":0,\"calo_sample\":%d,\"pdg_id\":%d,\"nhits\":%d,\"count\":%d,\"cells\":[",
-                   args.cs, args.pdgId, nhits, context.count);
+      std::fprintf(output, "{\"type\":\"cells\",\"call_index\":%lu,\"calo_sample\":%d,\"pdg_id\":%d,\"nhits\":%d,\"count\":%d,\"cells\":[",
+                   index, args.cs, args.pdgId, nhits, context.count);
       for (int i = 0; i < context.count; ++i) {
         const Cell_E& cell = args.hitcells_E_h[i];
         std::fprintf(output, "%s{\"cell_id\":%llu,\"energy\":", i ? "," : "", static_cast<unsigned long long>(cell.cellid));

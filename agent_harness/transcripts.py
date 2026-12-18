@@ -81,10 +81,15 @@ def _session_transcripts(kind: str, session_id: str | None,
     if kind == "claude":
         config = Path(env.get("CLAUDE_CONFIG_DIR", str(home / ".claude"))).expanduser()
         root = config / "projects"
-        matches = [p for p in root.glob(f"*/{session_id}.jsonl") if _safe_file(p, root)]
     else:
         config = Path(env.get("CODEX_HOME", str(home / ".codex"))).expanduser()
         root = config / "sessions"
+    boundary = env.get("AGENT_HARNESS_TRANSCRIPT_ROOT")
+    if boundary is not None and not root.resolve().is_relative_to(Path(boundary).resolve()):
+        raise OSError("Managed transcript store resolves outside the experiment home")
+    if kind == "claude":
+        matches = [p for p in root.glob(f"*/{session_id}.jsonl") if _safe_file(p, root)]
+    else:
         matches = [p for p in root.rglob(f"*{session_id}.jsonl")
                    if _safe_file(p, root)
                    and (_first_session_meta(p) or {}).get("id") == session_id]

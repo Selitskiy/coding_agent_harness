@@ -17,6 +17,7 @@ state-model-visualization = ["torch>=2.4", "numpy>=1.26", "plotly>=5.24", "matpl
 
 [project.scripts]
 agent-harness = "agent_harness.cli:main"
+agent-harness-holdout = "agent_harness.holdout:main"
 agent-state-model = "agent_state_model.cli:main"
 
 [tool.setuptools.packages.find]

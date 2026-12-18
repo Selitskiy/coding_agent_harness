@@ -316,7 +316,7 @@ def read_run(root: Path, override: dict | None = None, *, aggregation="identity"
     config = aggregation_config(aggregation, code_change_include, code_change_exclude)
     metadata = read_json(root / "metadata.json")
     if metadata.get("status") not in {"completed", "nonzero_exit", "timeout", "interrupted", "launch_error", "agent_error",
-                                      "validation_failed", "marker_not_found"}:
+                                      "validation_failed", "marker_not_found", "holdout_validation_failed"}:
         raise ValueError("run is still active or not finalized; prepare after finalization")
     kind = metadata.get("adapter_kind")
     if kind not in {"claude", "codex", "opencode"}:

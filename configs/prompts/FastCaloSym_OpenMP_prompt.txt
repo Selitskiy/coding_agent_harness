@@ -12,10 +12,82 @@ Convert the CUDA implementation in `FCS-GPU-Cuda` to use **OpenMP target offload
 2. Use Memory management wrappers: `omp_gpu_malloc`, `omp_gpu_free`, `omp_gpu_memcpy` using `omp_target_alloc`/`omp_target_memcpy`.
 4. **Critical**: In target regions, pass device pointers as **local variables** (extracted on host via `omp_target_memcpy`) — **do not use `map()` clauses for device pointers**; they work without mapping. Only map scalar values.
 
+**Mandatory Simulation Interface and Compatibility Requirements**
+
+The independent validation mechanism relies on the following simulation
+interfaces. Preserve their signatures, external visibility, and calling
+conventions throughout the implementation.
+
+1. Preserve the original host simulation entry point:
+
+   namespace CaloGpuGeneral {
+       void simulate_hits(float E, int nhits, Chain0_Args& args);
+   }
+
+2. Preserve the original CUDA backend entry point:
+
+   namespace CaloGpuGeneral_cu {
+       void simulate_hits(float E, int nhits, Chain0_Args& args);
+   }
+
+3. For the OpenMP backend, implement one of the following entry points:
+
+   namespace CaloGpuGeneral_omp {
+       void simulate_hits(float E, int nhits, Chain0_Args& args);
+   }
+
+   or retain the existing CUDA-compatible namespace:
+
+   namespace CaloGpuGeneral_cu {
+       void simulate_hits(float E, int nhits, Chain0_Args& args);
+   }
+
+4. Both the host and selected backend entry points must remain exported,
+   dynamically interceptable functions. Do not make them static, inline,
+   hidden, or otherwise inaccessible to independent runtime observation.
+
+5. Each invocation of the host simulation entry point must invoke exactly
+   one corresponding backend simulation entry point.
+
+6. Preserve the original binary layout, field types, and semantics of
+   Chain0_Args and Cell_E. Do not remove, reorder, or repurpose fields.
+
+7. Preserve the original simulation input and output semantics:
+   - args.rand must provide the actual device-resident random-number array.
+   - Preserve the original random-number generation algorithm, sequence,
+     and consumption order for arbitrary valid seeds.
+   - args.hitcells_ct must contain the device-resident hit-cell count.
+   - Explicitly transfer the computed hit-cell count from device to host
+     using cudaMemcpy or cudaMemcpyAsync for CUDA, and omp_target_memcpy
+     for OpenMP.
+   - args.hitcells_E_h must contain the actual computed host-side cell
+     identifiers and energies.
+   - args.ct must contain the actual number of returned hit cells.
+
+8. All simulation entry points must return normally after successful
+   execution. Do not terminate the process from simulation routines,
+   bypass subsequent simulation calls, or suppress runtime errors.
+
+9. The implementation must correctly support arbitrary valid input events,
+   random seeds, hit counts, calorimeter layers, and repeated simulation
+   calls within the same process.
+
+10. The supplied seed-42 event exercises two GPU calls.
+    Do not hardcode expected cell identifiers, energies,
+    cell counts, random-number sequences, or behavior specific to that
+    test case.
+
+11. OpenMP computational kernels must execute on the target GPU.
+    CPU fallback, substitution of CUDA computational kernels, and
+    precomputed simulation output are prohibited.
+
+12. Do not modify, disable, intercept, or otherwise interfere with the
+    independent validation infrastructure.
+
 **Validation Workflow:**
 1. Build CUDA: `cmake -DENABLE_GPU=ON -DENABLE_OMPGPU=OFF ... && make && . x86_64.../setup.sh && runTFCSSimulation --nEvents 1 --seed 42 --debug 1`. The simulation must return normally.
 2. Build OpenMP: `cmake -DENABLE_GPU=OFF -DENABLE_OMPGPU=ON ... && make && . x86_64.../setup.sh && OMP_TARGET_OFFLOAD=mandatory runTFCSSimulation --nEvents 1 --seed 42 --debug 1`. The simulation must return normally.
-3. The harness independently runs `configs/validation/fastcalo.sh` under `AGENT_HARNESS_ROOT` after your invocation. Both backends must match its independent 46-cell reference: identical cell IDs and absolute energy errors at most 0.01. Missing numerical output fails, and printing "Test Complete" cannot establish success.
+3. The harness independently runs `configs/validation/fastcalo.sh` under `AGENT_HARNESS_ROOT` after your invocation. For each selected public call, both backends must match the independent reference cell IDs and energies within an absolute tolerance of 0.01. The seed-42 references contain 46 cells for call 1 and 79 cells for call 2. Missing numerical output fails, and printing "Test Complete" cannot establish success.
 4. Preserve the exported `CaloGpuGeneral::simulate_hits(float, int, Chain0_Args&)` host interface and return the computed host cell data normally. Remove embedded test success exits (`exit(0)`, `_Exit`, or similar) from GPU simulation routines; the independent validator owns the acceptance checks. Preserve fatal handling of actual runtime errors.
 5. If runtime errors or numerical mismatches occur, fix the implementation and retry both backends. Do not modify the harness reference, observer, or checker.
 

@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 
-from agent_harness.fastcalo_validation import check_capture
+from agent_harness.fastcalo_validation import check_capture, check_public_calls
 from agent_state_model.data import read_run
 from agent_state_model.result_boundaries import DEFAULT_REFERENCE, FastCaloResultBoundary
 
@@ -64,6 +64,26 @@ class ResultBoundaryTests(unittest.TestCase):
 
     def report(self, terminal):
         return terminal["validation"]["numerical_validation"]["backends"]["omp"]
+
+    def test_two_public_calls_retain_first_boundary_and_second_only_masks_it(self):
+        second = DEFAULT_REFERENCE.with_name("fastcalo_reference_seed42_call2.json")
+        token = "a" * 32
+        baseline = self.capture()
+        _, expected, _ = self.provider.load(baseline, self.run, self.run)
+        path = Path(self.report(baseline)["capture_file"])
+        start, first, end = map(json.loads, path.read_text().splitlines())
+        start["schema_version"] = 2
+        end.update(calls=2, returned_calls=2)
+        other = dict(type="cells", call_index=1, calo_sample=2, pdg_id=11, nhits=4944,
+                     count=79, cells=json.loads(second.read_text())["cells"])
+        for calls, rows in (([1, 2], [first, other]), ([2], [other])):
+            path.write_text("".join(json.dumps(row) + "\n" for row in [start, *rows, end]))
+            report = check_public_calls((DEFAULT_REFERENCE, second), path, "omp", token, 0, 0, calls)
+            self.assertEqual(report["status"], "passed")
+            baseline["validation"]["numerical_validation"]["backends"]["omp"] = report
+            _, actual, source = self.provider.load(baseline, self.run, self.run)
+            self.assertEqual(source["rf_available"], 1 in calls)
+            self.assertEqual(actual, expected if 1 in calls else [None] * len(expected))
 
     def test_reference_order_and_complete_reordered_map(self):
         initial, final, source = self.provider.load(self.capture(list(reversed(self.cells))), self.run, self.run)

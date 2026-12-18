@@ -636,8 +636,9 @@ what can be supported by existing saved metadata:
   the simulation's scientific numerical output. A successful agent process
   alone does not imply a passing task.
 
-New FastCalo validation uses an independent 46-cell energy check and saves its
-numeric diagnostics under `validation.numerical_validation`. Historical marker-based
+FastCalo validation records the selected public comparisons under
+`validation.numerical_validation`. The four per-call verdicts are in root
+`fidelity_tests`. Only public call 1 supplies the 46-cell result boundary. Historical marker-based
 passes retain their original meaning. The default `Rf` vector still uses the six
 status/duration features listed above. Select `--result-boundary-source fastcalo-cells`
 to use the reference cell energies and captured OpenMP output instead, as described
@@ -928,8 +929,16 @@ endpoint, post-validation source hash, numerical-report hash and OpenMP capture
 hash must agree. An unverified association masks `Rf`, even when numerical output
 is complete. If the selected reference has changed since collection, use
 `--result-reference results/<run>/state_capture/references/result.json` to select
-the preserved fixture. Finalized `validation_failed` and `marker_not_found` runs
+the preserved fixture. Finalized `validation_failed`, `marker_not_found`, and
+`holdout_validation_failed` runs
 are accepted as observations; the verdict does not filter supervised failures.
+
+The optional [private single-event benchmark](../README.md#private-single-event-fastcalo-benchmark)
+is a separate final check, recorded in root `holdout_validation` metadata and
+`validation/holdout/`. Its per-call cell maps have variable sizes. The existing
+94-component `fastcalo-cells` boundary continues to use the public 46-cell
+reference and public OpenMP call 1. If that call is disabled, `Rf` is masked.
+The second public map and both private maps stay outside this vector.
 
 Select only runs for this FastCalo task when enabling this mode. The explicit mode
 asserts that the selected reference is the desired initial goal, including for

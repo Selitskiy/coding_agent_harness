@@ -4,6 +4,10 @@
     "results_dir": "./results",
     "allow_web_search": false,
     "allow_mcp_servers": true,
+    "experiment_environment": {
+      "mode": "legacy",
+      "cleanup_previous": true
+    },
     "blocked_paths": ["/home/sselitski/coding_agent_harness/results","/home/sselitski/FCS-GPU-Cuda"],
     "timeout_seconds": 28800,
     "unsupported_policy": "warn"
@@ -104,6 +108,27 @@
       "model": "inkling-2-small",
       "initial_project_tarball": "~/FCS-GPU-Cuda.tar",
       "sandbox_dir": "~/CodeExp",
+      "experiment_environment": {
+        "mode": "strict",
+        "cleanup_previous": true,
+        "read_only_paths": [
+          "/home/atif/packages",
+          "/home/atif/spack/opt/spack",
+          "~/FastCaloSimInputs"
+        ],
+        "copy_home_paths": [
+          ".claude/settings.brain.json"
+        ],
+        "gpu_devices": [
+          "/dev/nvidia0",
+          "/dev/nvidiactl",
+          "/dev/nvidia-uvm"
+        ],
+        "validation_writable_paths": [
+          "FCS-GPU-Cuda/build_cuda",
+          "FCS-GPU-Cuda/build_omp"
+        ]
+      },
       "metrics_subdirectories": {
         "FastCaloSimAnalyzer": "FCS-GPU-Cuda/FastCaloSimAnalyzer/FastCaloGpu/src"
       },
@@ -120,6 +145,14 @@
       "successful_marker": "All Tests Complete",
       "validation": {
         "command": ["/bin/bash", "./validation/fastcalo.sh"],
+        "fidelity_calls": [1, 2],
+        "timeout_seconds": 1800
+      },
+      "holdout_validation": {
+        "enabled": true,
+        "fidelity_calls": [1, 2],
+        "suite_id": "fastcalo-private-v1",
+        "agent_feedback": "none",
         "timeout_seconds": 1800
       },
       "max_continue_loops": 10

@@ -18,6 +18,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "agent_harness"
 
 from .config import load_config
+from .fidelity import fidelity_passed
 from .processes import ProcessCleanupError, ProcessRun
 from .reporting import configuration_summary
 from .retrospective import ASSESSMENT_BASIS
@@ -30,6 +31,21 @@ from .runner import (TaskInterrupted, conditional_success_reason, execute, provi
 def _print_configuration(result: dict, *, file=None) -> None:
     print(f"  Agent: {result.get('agent_key', 'unknown')} (kind={result.get('adapter_kind', 'generic')})", file=file)
     print(f"  Model: {result.get('model') or 'default'}", file=file)
+    environment = result.get("experiment_environment")
+    if environment:
+        print(f"  Experiment environment: {environment['mode']} (network: host)", file=file)
+        if environment.get("mode") == "strict" and environment.get("preflight"):
+            print(f"  Filesystem preflight: {environment['preflight']['status']}", file=file)
+            if environment.get("managed_home"):
+                print(f"  Managed home: {environment['managed_home']}", file=file)
+            print(f"  Environment storage: {environment.get('lifecycle', 'planned')}", file=file)
+            for note in environment.get("output_errors", []):
+                print(f"  Environment storage note: {note}", file=file)
+            cleanup = environment.get("cleanup", {})
+            print(f"  Environment cleanup: {len(cleanup.get('removed', []))} removed, "
+                  f"{len(cleanup.get('retained', []))} retained", file=file)
+            for item in cleanup.get("retained", [])[:3]:
+                print(f"    Retained {item['environment_id']}: {item['reason']}", file=file)
     if result.get("allow_web_search") is False:
         print("  Web search: DISABLED (native tools)", file=file)
     elif result.get("allow_web_search") is True:
@@ -100,6 +116,11 @@ def _validation_result(result: dict) -> dict | None:
 
 def _task_outcome(result: dict) -> tuple[str, str]:
     """Require independent evidence before reporting a task as successful."""
+    if not fidelity_passed(result):
+        return "failed", "required fidelity tests failed or missing"
+    private = result.get("holdout_validation")
+    if private is not None and private.get("status") != "passed":
+        return "failed", "private validation " + private.get("status", "not_run")
     if result.get("task_status") == "conditional_success":
         agent = _agent_execution(result)
         if (recovery_validation_passed(result) and recovery_validation_passed(agent)
@@ -123,9 +144,38 @@ def _task_outcome(result: dict) -> tuple[str, str]:
         return "failed", "task failed"
     if result.get("task_status") == "passed" and validation is not None:
         return "passed", "independent validation passed"
+    if result.get("task_status") == "passed" and private is not None:
+        return "passed", "independent private validation passed"
     if validation is not None:
         return "unverified", "task verification incomplete"
     return "unverified", "no independent validation configured"
+
+
+def _print_fidelity(result, *, file=None):
+    def measurement(row):
+        error = row.get("maximum_absolute_error")
+        value = "unavailable" if error is None else f"{error:.10g}"
+        matched = row.get("matched_cells")
+        expected = row.get("expected_cells")
+        counts = f"{matched if matched is not None else '?'}/{expected or '?'} cells"
+        return f"{counts}, max absolute error={value}"
+
+    tests = result.get("fidelity_tests") or {}
+    for stage, numbers in result["fidelity_calls"].items():
+        for number in (1, 2):
+            row = tests.get(f"{stage}_call_{number}", {})
+            status = row.get("status", "not_run" if number in numbers else "disabled")
+            label = status.replace("_", " ").upper()
+            detail = ""
+            if status in ("passed", "failed"):
+                if stage == "public":
+                    pairs = row.get("backends", {})
+                    detail = " | ".join(f"{name} {pairs[key]['status'].upper()} ({measurement(pairs[key])})"
+                                        for key, name in (("cuda", "CUDA"), ("omp", "OpenMP")) if key in pairs)
+                else:
+                    detail = measurement(row)
+            suffix = f" — {detail}" if detail else ""
+            print(f"  {stage.title()} call {number}: {label}{suffix}", file=file)
 
 
 def _print_task_status(result: dict, *, file=None) -> None:
@@ -156,7 +206,7 @@ def _print_task_status(result: dict, *, file=None) -> None:
             if validation.get(f"{stream}_file"):
                 print(f"  Validation {stream}: {validation[f'{stream}_file']}", file=file)
     numerical = final_openmp_summary(result)
-    if numerical is not None:
+    if numerical is not None and "fidelity_calls" not in result:
         print(f"  OpenMP numerical validation: {numerical['status'].upper()}", file=file)
         error = numerical["maximum_absolute_error"]
         if numerical["coverage"] == "unavailable":
@@ -169,6 +219,20 @@ def _print_task_status(result: dict, *, file=None) -> None:
             return str(value) if value is not None else "unknown"
         print(f"  OpenMP reference cells: matched={count('matched_cell_ids')}/{count('expected_cells')}, "
               f"missing={count('missing_cell_count')}, unexpected={count('unexpected_cell_count')}", file=file)
+    private = result.get("holdout_validation")
+    if private is not None:
+        print(f"  Private benchmark: {private.get('status', 'not_run').upper()} "
+              f"(suite={private.get('suite_id')}, cases=1, events=1)", file=file)
+        error = private.get("maximum_absolute_error")
+        detail = "unavailable" if error is None else f"{error:.10g} (tolerance: {private['absolute_tolerance']:.10g})"
+        if private.get("coverage") == "partial":
+            detail += "; partial: matched reference cells only"
+        print(f"  Private maximum absolute error: {detail}", file=file)
+        if private.get("report_file"):
+            print(f"  Private benchmark report: {private['report_file']}", file=file)
+    if "fidelity_calls" in result:
+        print("  FastCalo fidelity tests (absolute tolerance 0.01)", file=file)
+        _print_fidelity(result, file=file)
     outcome, reason = _task_outcome(result)
     label = {"passed": "SUCCESS", "conditional_success": "Conditional Success",
              "failed": "FAILURE", "unverified": "UNVERIFIED"}[outcome]
@@ -327,6 +391,8 @@ def main(argv=None) -> int:
                     help="Allow previous harness processes SECONDS to stop before SIGKILL (default: 5)")
     ap.add_argument("--block-path", action="append", metavar="DIR",
                     help="Deny agent access to DIR and its contents (Linux/Bubblewrap); repeatable")
+    ap.add_argument("--environment-mode", choices=("legacy", "strict"),
+                    help="Override experiment filesystem isolation mode (default: configured, or legacy)")
     ap.add_argument("--no-web-search", action="store_true",
                     help="Disable native web-search tools, independently of MCP settings")
     ap.add_argument("--no-mcp-servers", action="store_true",
@@ -395,6 +461,11 @@ def main(argv=None) -> int:
                 if not isinstance(current, list):
                     raise ValueError("blocked_paths must be an array of nonempty directory paths")
                 experiment["blocked_paths"] = current + args.block_path
+            if args.environment_mode is not None:
+                if not isinstance(experiment.get("experiment_environment", {}), dict):
+                    raise ValueError("experiment_environment must be an object")
+                experiment["experiment_environment"] = {
+                    **experiment.get("experiment_environment", {}), "mode": args.environment_mode}
             for _ in range(args.repeat):
                 try:
                     summary = configuration_summary(config, experiment)

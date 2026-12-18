@@ -1,0 +1,337 @@
+{
+  "schema_version": 1,
+  "reference_id": "fastcalo-seed42-call2-cells-v1",
+  "expected_cell_count": 79,
+  "absolute_tolerance": 0.01,
+  "seed": 42,
+  "call_index": 1,
+  "calo_sample": 2,
+  "pdg_id": 11,
+  "nhits": 4944,
+  "source": {
+    "symbol": "CaloGpuGeneral_cu::simulate_hits",
+    "sha256": "1aa39e3f57d6020c9ac2ae97bc566df64d004d9e3a533f0890df8f11f5352b57",
+    "first_event": 0,
+    "energy": 65536,
+    "eta_min": 0.2,
+    "comment": "Second GPU call from three matching public seed-42 CUDA captures. Only the embedded self-test and early exit were removed from the simulation routine."
+  },
+  "cells": [
+    {
+      "cell_id": 120892,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121145,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 121146,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121148,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121149,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121398,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121400,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121401,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 121402,
+      "energy": 52.6847076
+    },
+    {
+      "cell_id": 121403,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121404,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 121405,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121655,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 121656,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 121657,
+      "energy": 115.906357
+    },
+    {
+      "cell_id": 121658,
+      "energy": 126.443298
+    },
+    {
+      "cell_id": 121659,
+      "energy": 73.7585907
+    },
+    {
+      "cell_id": 121660,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 121661,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121662,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 121663,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121909,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 121911,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 121912,
+      "energy": 73.7585907
+    },
+    {
+      "cell_id": 121913,
+      "energy": 337.182007
+    },
+    {
+      "cell_id": 121914,
+      "energy": 642.752869
+    },
+    {
+      "cell_id": 121915,
+      "energy": 474.162048
+    },
+    {
+      "cell_id": 121916,
+      "energy": 115.906357
+    },
+    {
+      "cell_id": 121917,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 121918,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 122165,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122166,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122167,
+      "energy": 52.6847076
+    },
+    {
+      "cell_id": 122168,
+      "energy": 200.201889
+    },
+    {
+      "cell_id": 122169,
+      "energy": 1833.43018
+    },
+    {
+      "cell_id": 122170,
+      "energy": 32338.3105
+    },
+    {
+      "cell_id": 122171,
+      "energy": 5826.94482
+    },
+    {
+      "cell_id": 122172,
+      "energy": 242.349655
+    },
+    {
+      "cell_id": 122173,
+      "energy": 73.7585907
+    },
+    {
+      "cell_id": 122174,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 122175,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122420,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122423,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 122424,
+      "energy": 168.591064
+    },
+    {
+      "cell_id": 122425,
+      "energy": 790.269836
+    },
+    {
+      "cell_id": 122426,
+      "energy": 5257.94092
+    },
+    {
+      "cell_id": 122427,
+      "energy": 1443.56165
+    },
+    {
+      "cell_id": 122428,
+      "energy": 147.517181
+    },
+    {
+      "cell_id": 122429,
+      "energy": 42.1477661
+    },
+    {
+      "cell_id": 122430,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122432,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122677,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122678,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122679,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122680,
+      "energy": 84.2955322
+    },
+    {
+      "cell_id": 122681,
+      "energy": 126.443298
+    },
+    {
+      "cell_id": 122682,
+      "energy": 273.960449
+    },
+    {
+      "cell_id": 122683,
+      "energy": 105.369415
+    },
+    {
+      "cell_id": 122684,
+      "energy": 105.369415
+    },
+    {
+      "cell_id": 122685,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122686,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122933,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122934,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 122935,
+      "energy": 42.1477661
+    },
+    {
+      "cell_id": 122936,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 122937,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 122938,
+      "energy": 94.8324738
+    },
+    {
+      "cell_id": 122939,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 122940,
+      "energy": 42.1477661
+    },
+    {
+      "cell_id": 122941,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 123193,
+      "energy": 21.0738831
+    },
+    {
+      "cell_id": 123194,
+      "energy": 31.6108246
+    },
+    {
+      "cell_id": 123195,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 123444,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 123446,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 123449,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 123452,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 123707,
+      "energy": 10.5369415
+    },
+    {
+      "cell_id": 123966,
+      "energy": 10.5369415
+    }
+  ]
+}

@@ -24,6 +24,9 @@ from .config import (argv_parts, deep_merge, project_paths, resolve_agent, resol
                      resolve_metric_loc_exclusions, resolve_metric_subdirectories, resolve_path, resolve_state_capture)
 from .metrics import METRIC_KEYS, TOKEN_KEYS, _claude_model_usage, aggregate_metrics, collect_metrics
 from .filesystem import blocked_paths, restrict_agent
+from .experiment_environment import ExperimentEnvironment, resolve_environment
+from .holdout import HoldoutValidation, resolve_holdout
+from .fidelity import attach_fidelity, fidelity_passed
 from .launch import build_environment, describe_launch, redact_configuration
 from .opencode_wait import (BACKGROUND_WAIT_TIMEOUT_KEY, OpenCodeBackgroundWaitTimeout,
                             background_wait_timeout, wait_for_opencode)
@@ -144,21 +147,27 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
             allow_missing_cwd: bool = False) -> tuple[Plan, dict, dict, Path, Path, int, str, dict]:
     agent, inference, cwd, prompt, timeout, policy, extra_env = derive(
         config, exp, base, check_required_env=not dry_run, allow_missing_cwd=dry_run or allow_missing_cwd)
-    plan = build_plan(agent, inference, prompt, run_dir)
+    isolation = exp.get("_experiment_environment")
+    plan_output = isolation.output_directory(run_dir) if isolation is not None else run_dir
+    plan = build_plan(agent, inference, prompt, plan_output)
     request_telemetry = exp.get("request_telemetry", agent.get("request_telemetry",
                                 (config.get("defaults") or {}).get("request_telemetry", False)))
     if not isinstance(request_telemetry, bool):
         raise ValueError("request_telemetry must be a boolean")
     if request_telemetry:
-        plan.env.update(AGENT_HARNESS_REQUEST_LOG=str(run_dir / "telemetry" / "provider-requests.jsonl"),
+        plan.env.update(AGENT_HARNESS_REQUEST_LOG=str(plan_output / "telemetry" / "provider-requests.jsonl"),
                         AGENT_HARNESS_INVOCATION_ID=uuid4().hex)
-        if not dry_run:
-            _write_private(Path(plan.env["AGENT_HARNESS_REQUEST_LOG"]), b"", run_dir)
+        if not dry_run and (isolation is None or isolation.active):
+            target = (isolation.backing(Path(plan.env["AGENT_HARNESS_REQUEST_LOG"]))
+                      if isolation is not None else Path(plan.env["AGENT_HARNESS_REQUEST_LOG"]))
+            _write_private(target, b"", isolation.storage / "home" if isolation is not None else run_dir)
     allow_web_search = resolve_allow_web_search(config, exp)
     allow_mcp_servers = resolve_allow_mcp_servers(config, exp)
     restricted_tools = False in (allow_web_search, allow_mcp_servers)
     if allow_mcp_servers is False and agent.get("kind") == "codex":
         guard_codex_mcp(plan, agent)
+        if isolation is not None:
+            plan.argv[0] = "/usr/bin/python3"  # The guard uses only the standard library.
     if restricted_tools and agent.get("kind") == "opencode":
         plan.env["XDG_STATE_HOME"] = str(exp.get("_restricted_state_dir", run_dir / "agent-state"))
     if plan.unsupported and policy == "error":
@@ -166,12 +175,18 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
     task_run_dir = Path(exp.get("_task_run_dir", run_dir)).resolve()
     exposed_run_dir = task_run_dir if task_run_dir.parent == _results_root(config) else None
     paths = blocked_paths(config, exp, agent, base, exposed_run_dir=exposed_run_dir)
-    plan.launch_prefix = restrict_agent(
-        plan, paths, cwd=cwd, prompt=prompt, run_dir=run_dir,
-        agent_kind=agent.get("kind", "generic"),
-        state_dir=Path(exp.get("_restricted_state_dir", run_dir / "agent-state")),
-        environment={**os.environ, **extra_env, **plan.env}, dry_run=dry_run,
-        exposed_run_dir=exposed_run_dir)
+    if isolation is not None:
+        plan.launch_prefix = isolation.wrap_agent(
+            plan, paths=paths, cwd=cwd, prompt=prompt, run_dir=run_dir,
+            agent_kind=agent.get("kind", "generic"), environment={**os.environ, **extra_env, **plan.env},
+            planning=dry_run or not isolation.active, configuration=agent)
+    else:
+        plan.launch_prefix = restrict_agent(
+            plan, paths, cwd=cwd, prompt=prompt, run_dir=run_dir,
+            agent_kind=agent.get("kind", "generic"),
+            state_dir=Path(exp.get("_restricted_state_dir", run_dir / "agent-state")),
+            environment={**os.environ, **extra_env, **plan.env}, dry_run=dry_run,
+            exposed_run_dir=exposed_run_dir)
     report_env = {**os.environ, **extra_env, **plan.env}
     metadata = {
         "run_name": exp["name"], "agent_key": exp["agent"],
@@ -194,12 +209,15 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
     if not dry_run:
         metadata.update(process_metadata())
     if request_telemetry:
-        metadata.update(request_log_file=plan.env["AGENT_HARNESS_REQUEST_LOG"],
+        metadata.update(request_log_file=str(run_dir / "telemetry/provider-requests.jsonl"),
                         request_invocation_id=plan.env["AGENT_HARNESS_INVOCATION_ID"])
+    if isolation is not None:
+        metadata["experiment_environment"] = isolation.describe()
+        metadata["filesystem_restriction"] = "bubblewrap-strict"
     if paths:
         metadata["blocked_paths"] = [str(path) for path in paths]
-        metadata["filesystem_restriction"] = "bubblewrap"
-        if exposed_run_dir is not None and exposed_run_dir.parent in paths:
+        metadata.setdefault("filesystem_restriction", "bubblewrap")
+        if isolation is None and exposed_run_dir is not None and exposed_run_dir.parent in paths:
             metadata["filesystem_exposed_run_dir"] = str(exposed_run_dir)
     if allow_web_search is not None:
         metadata["allow_web_search"] = allow_web_search
@@ -508,6 +526,10 @@ def conditional_success_reason(result: dict) -> str:
 
 
 def _task_status(result: dict, validation: ValidationSpec | None, *, interrupted: bool = False) -> str:
+    if not fidelity_passed(result):
+        return "failed"
+    if result.get("holdout_validation") is not None and result["holdout_validation"].get("status") != "passed":
+        return "failed"
     if interrupted:
         return "failed"
     if validation is not None and recovery_validation_passed(result):
@@ -516,7 +538,7 @@ def _task_status(result: dict, validation: ValidationSpec | None, *, interrupted
         return "failed"
     if validation is not None:
         return "passed" if result.get("validation", {}).get("status") == "passed" else "failed"
-    return "unverified"
+    return "passed" if result.get("holdout_validation", {}).get("status") == "passed" else "unverified"
 
 
 def _record_task_status(result: dict, validation: ValidationSpec | None, *, interrupted: bool = False) -> None:
@@ -571,6 +593,43 @@ def _continuation_failure(exp: dict, attempt_dir: Path, started: float, exc: Bas
 
 def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             skip_sandbox_cleanup: bool = False) -> dict:
+    settings = resolve_environment(config, exp, base)
+    private_settings = resolve_holdout(config, exp)
+    if private_settings["enabled"] and settings["mode"] != "strict":
+        raise ValueError("Private held-out validation requires experiment_environment.mode=strict")
+    if settings["mode"] == "legacy":
+        result = _execute(config, exp, base, dry_run=dry_run, skip_sandbox_cleanup=skip_sandbox_cleanup)
+        result["experiment_environment"] = {"mode": "legacy", "network": "host"}
+        if not dry_run:
+            (Path(result["run_dir"]) / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        return result
+    workspace, _, _ = _workspace_options(config, exp, base)
+    isolation = ExperimentEnvironment(settings, workspace)
+    exp = dict(exp, _experiment_environment=isolation)
+    if private_settings["enabled"]:
+        exp["_holdout_manager"] = HoldoutValidation(private_settings, workspace, isolation)
+    result = None
+    try:
+        result = _execute(config, exp, base, dry_run=dry_run, skip_sandbox_cleanup=skip_sandbox_cleanup)
+        return result
+    except TaskInterrupted as exc:
+        result = exc.result
+        raise
+    finally:
+        try:
+            if not dry_run:
+                if result is None or result.get("status") == "interrupted":
+                    isolation.output_errors.append("Unfinished or interrupted experiment; storage retained for inspection")
+                isolation.close()
+        finally:
+            if result is not None:
+                result["experiment_environment"] = isolation.describe()
+                if not dry_run:
+                    (Path(result["run_dir"]) / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
+            skip_sandbox_cleanup: bool = False) -> dict:
     # Resume IDs belong only to retries of this call, never a subsequent run.
     exp = dict(exp)
     exp.pop("_resume_session_id", None)
@@ -610,6 +669,11 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         _, _, default_cwd, _, _, _, _ = derive(config, exp, base, check_required_env=False,
                                                allow_missing_cwd=True)
         validation = resolve_validation(exp, base, default_cwd)
+    private = exp.get("_holdout_manager")
+    public_calls = validation.fidelity_calls if validation else []
+    private_calls = private.fidelity_calls if private else []
+    if "validation" in exp and validation is None and not private_calls:
+        raise ValueError("Enable at least one FastCalo fidelity call")
     validation_plan = describe_validation(validation) if validation is not None else None
     continuation = exp.get("continue_prompt_file")
     if loops and ((marker is None and validation is None) or not isinstance(continuation, str) or not continuation):
@@ -622,6 +686,9 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             raise FileNotFoundError(f"Continuation prompt file does not exist: {continuation}")
     if dry_run:
         result = _execute_once(config, exp, base, dry_run=True)
+        if validation is not None and exp.get("_experiment_environment") is not None:
+            validation_plan = describe_validation(ValidationSpec(validation.command, validation.cwd,
+                validation.env, validation.timeout_seconds, execution_environment=exp["_experiment_environment"]))
         setup = _prepare_project(config, exp, base, dry_run=True, validation=validation,
                                  skip_cleanup=skip_sandbox_cleanup)
         if setup is not None:
@@ -630,9 +697,15 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                       successful_marker=marker, max_continue_loops=loops, task_status="unverified")
         if validation_plan is not None:
             result["validation"] = validation_plan
+        if exp.get("_holdout_manager") is not None:
+            result["holdout_validation"] = exp["_holdout_manager"].planned()
+        attach_fidelity(result, public_calls, private_calls)
         return result
 
     run_dir = make_run_dir(config, base, exp["name"])
+    isolation = exp.get("_experiment_environment")
+    if isolation is not None:
+        isolation.bind_run(run_dir)
     exp["_task_run_dir"] = str(run_dir)
     exp["_restricted_state_dir"] = str(run_dir / "agent-state")
     attempts = []
@@ -650,7 +723,7 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         pass
     interrupted = False
     setup_failed = False
-    if any(key in exp for key in ("initial_project_tarball", "sandbox_dir")):
+    if isolation is not None or any(key in exp for key in ("initial_project_tarball", "sandbox_dir")):
         setup_metadata: dict = {}
         try:
             # Check prompts, cwd constraints, CLI mappings and credentials before
@@ -658,8 +731,14 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             _, setup_metadata, _, _, _, _, _, _ = prepare(config, exp, base, run_dir, allow_missing_cwd=True)
             setup_metadata.update(status="preparing_project", exit_code=None)
             (run_dir / "metadata.json").write_text(json.dumps(setup_metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+            if exp.get("_holdout_manager") is not None:
+                exp["_holdout_manager"].preflight()
+            if isolation is not None:
+                isolation.start()
             setup = _prepare_project(config, exp, base, validation=validation,
                                      skip_cleanup=skip_sandbox_cleanup)
+            if isolation is not None:
+                isolation.prepare_workspace()
             setup_metadata["project_setup"] = setup
             exp = dict(exp, _project_setup=setup)
             derive(config, exp, base)  # An explicitly selected project cwd must now exist.
@@ -760,6 +839,9 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                             if frozen_reference:
                                 capture_env["AGENT_HARNESS_RESULT_REFERENCE_FILE"] = frozen_reference
                             validation_spec = ValidationSpec(validation.command, validation.cwd, capture_env, validation.timeout_seconds)
+                        if isolation is not None:
+                            validation_spec = ValidationSpec(validation_spec.command, validation_spec.cwd,
+                                validation_spec.env, validation_spec.timeout_seconds, execution_environment=isolation)
                         if recovery:
                             result["validation"] = run_validation(validation_spec, attempt_dir, trigger=trigger)
                         else:
@@ -838,10 +920,6 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             note += "; the completed per-file artifact was retained."
         result["workspace_changes"].setdefault("notes", []).append(note)
         result["metrics"]["notes"].append(note)
-    result["duration_seconds"] = round(time.monotonic() - started, 3)
-    result["metrics"]["duration_seconds"] = result["duration_seconds"]
-    result["metrics"]["coverage"]["duration_seconds"] = "complete"
-    result["metrics"]["sources"].append("monotonic_clock")
     if validation is not None:
         result.setdefault("validation", {**validation_plan, "status": "not_run", "exit_code": None})
         for attempt in attempts:
@@ -851,8 +929,29 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             result["status"] = "interrupted"
         elif validation is not None and result["validation"]["status"] != "passed":
             result["status"] = "validation_failed"
-        elif validation is None and marker is not None and not found:
+        elif validation is None and private is None and marker is not None and not found:
             result["status"] = "marker_not_found"
+    if private is not None:
+        result["holdout_validation"] = {**private.planned(), "status": "not_run",
+            "reason": "Development execution/validation or process cleanup did not complete successfully"}
+        # A public numerical failure should not hide private results on the final
+        # submission. Never pass private findings back into the retry loop.
+        development_ok = (result["status"] == "completed" or recovery_validation_passed(result)
+                          or (public_calls and result["status"] == "validation_failed"))
+        if (not interrupted and not setup_failed and development_ok
+                and (result.get("process_cleanup") or {}).get("status") == "completed"):
+            result["holdout_validation"] = private.run(run_dir)
+            if result["holdout_validation"]["status"] == "interrupted":
+                interrupted = True
+            if result["holdout_validation"]["status"] != "passed" and result["status"] == "completed":
+                result["status"] = "holdout_validation_failed"
+    attach_fidelity(result, public_calls, private_calls)
+    if result["status"] == "completed" and not fidelity_passed(result):
+        result["status"] = "validation_failed"
+    result["duration_seconds"] = round(time.monotonic() - started, 3)
+    result["metrics"]["duration_seconds"] = result["duration_seconds"]
+    result["metrics"]["coverage"]["duration_seconds"] = "complete"
+    result["metrics"]["sources"].append("monotonic_clock")
     _record_task_status(result, validation, interrupted=interrupted)
     for attempt in attempts:
         attempt.setdefault("task_status", _task_status(attempt, validation))
@@ -957,6 +1056,8 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
         planned_run_dir = _results_root(config) / "<run_dir>"
         planned_exp = dict(exp, _task_run_dir=str(planned_run_dir),
                            _restricted_state_dir=str(planned_run_dir / "agent-state"))
+        if exp.get("_experiment_environment") is not None:
+            exp["_experiment_environment"].bind_run(planned_run_dir)
         plan, metadata, _, cwd, prompt, _, _, userenv = prepare(
             config, planned_exp, base, planned_run_dir, dry_run=True)
         env, overrides, unset = build_environment(userenv, plan.env)
@@ -988,6 +1089,8 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
         metadata["warning"] = "Some requested parameters could not be mapped. See unsupported."
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     env, overrides, unset = build_environment(userenv, plan.env)
+    isolation = exp.get("_experiment_environment")
+    collector_env = isolation.collector_environment(env) if isolation is not None else env
     metadata.update(describe_launch(plan.argv, cwd, prompt, stdin_prompt=plan.stdin_prompt,
                                    prompt_arg_index=plan.prompt_arg_index, environment=env,
                                    overrides=overrides, unset=unset))
@@ -1022,7 +1125,7 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                        (json.dumps(opencode_before) + "\n").encode(), run_dir)
     if metadata["adapter_kind"] in {"codex", "claude"} and resume_id is not None:
         try:
-            checkpoint = checkpoint_transcripts(metadata["adapter_kind"], resume_id, env, run_dir)
+            checkpoint = checkpoint_transcripts(metadata["adapter_kind"], resume_id, collector_env, run_dir)
             if checkpoint is not None:
                 metadata["transcript_checkpoint_file"] = str(run_dir / "telemetry" / "checkpoint.json")
                 metadata["transcript_scope"] = "pending_invocation_delta"
@@ -1048,6 +1151,8 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                 checkpoint_note = "Resume transcript unavailable before launch; using current CLI telemetry only."
         except Exception as exc:
             checkpoint_note = f"Unable to checkpoint resume transcript: {type(exc).__name__}: {exc}"
+            if isolation is not None:
+                isolation.output_errors.append(checkpoint_note)
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     out_path, err_path = run_dir / "stdout.txt", run_dir / "stderr.txt"
     start = time.monotonic()
@@ -1059,9 +1164,11 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
             input_fp = prompt.open("rb") if plan.stdin_prompt else open(os.devnull, "rb")
             with input_fp:
                 proc = subprocess.Popen(plan.argv, cwd=cwd, env=env, stdin=input_fp,
-                                        stdout=out, stderr=err, start_new_session=True)
+                                        stdout=out, stderr=err, start_new_session=True, close_fds=True)
                 try:
                     track_process(proc)
+                    if isolation is not None:
+                        isolation.track(proc)
                     if metadata["adapter_kind"] == "opencode" and metadata[BACKGROUND_WAIT_TIMEOUT_KEY]:
                         returncode = wait_for_opencode(
                             proc, out_path, timeout=timeout,
@@ -1084,12 +1191,17 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                     status = "launch_error"
                     raise
                 finally:
-                    if exp.get("_capture_invocation") is not None or status in {"timeout", "interrupted", "launch_error"} or returncode not in (None, 0):
+                    if isolation is not None or exp.get("_capture_invocation") is not None or status in {"timeout", "interrupted", "launch_error"} or returncode not in (None, 0):
                         try:
                             _end_process_group(proc)
                         except OSError as exc:
                             metadata["process_cleanup"] = {"status": "failed", "error": redact_configuration(
                                 f"{type(exc).__name__}: {exc}", env)}
+                            if isolation is not None:
+                                isolation.output_errors.append("Process shutdown was not confirmed; managed files retained")
+                                if status == "completed":
+                                    status = "launch_error"
+                                    exception = "Strict environment process cleanup failed"
                         else:
                             metadata["process_cleanup"] = {"status": "completed"}
                         returncode = proc.returncode
@@ -1103,6 +1215,11 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                         duration_seconds=round(time.monotonic() - start, 3))
         if exception:
             metadata["launch_error"] = exception
+        if isolation is not None:
+            if (metadata.get("process_cleanup") or {}).get("status") == "completed":
+                isolation.collect_outputs(
+                    run_dir, claude_debug=metadata["adapter_kind"] == "claude" and agent.get("debug", False))
+            metadata["experiment_environment"] = isolation.describe()
         # Persist the process outcome before potentially lengthy log collection.
         metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
         if out_path.exists():
@@ -1133,16 +1250,21 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
             capture_path = run_dir / "telemetry" / "opencode-after.json"
             _write_private(capture_path, (json.dumps(opencode_capture) + "\n").encode(), run_dir)
             metadata["opencode_session_usage_file"] = str(capture_path)
-        if not resumed or checkpoint is not None:
+        collector_allowed = isolation is None or (metadata.get("process_cleanup") or {}).get("status") == "completed"
+        if not collector_allowed:
+            telemetry_notes.append("Managed transcript collection skipped because process shutdown was not confirmed.")
+        elif not resumed or checkpoint is not None:
             try:
                 if checkpoint is not None:
-                    transcript = preserve_transcript(kind, session_id, env, run_dir, checkpoint=checkpoint)
+                    transcript = preserve_transcript(kind, session_id, collector_env, run_dir, checkpoint=checkpoint)
                     if transcript is None:
                         telemetry_notes.append("Resume transcript disappeared; using current CLI telemetry only.")
                 else:
-                    transcript = preserve_transcript(kind, session_id, env, run_dir)
+                    transcript = preserve_transcript(kind, session_id, collector_env, run_dir)
             except Exception as exc:
                 telemetry_notes.append(f"Unable to preserve transcript: {type(exc).__name__}: {exc}")
+                if isolation is not None:
+                    isolation.output_errors.append(telemetry_notes[-1])
         else:
             telemetry_notes.append("Resumed session: metrics use this invocation's stream; historical transcript excluded.")
         metadata["transcript_scope"] = ("invocation_delta" if checkpoint is not None else "session") if transcript else "cli_only"

@@ -24,10 +24,14 @@ require_tool() {
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 checker=$script_dir/../../agent_harness/fastcalo_validation.py
 reference=${AGENT_HARNESS_RESULT_REFERENCE_FILE:-$script_dir/fastcalo_reference_seed42.json}
+second_reference=$script_dir/fastcalo_reference_seed42_call2.json
+calls=${AGENT_HARNESS_PUBLIC_CALLS-1,2}
+case "$calls" in 1|2|1,2) ;; *) fail "expected public call selection 1, 2, or 1,2" ;; esac
+readonly calls
 probe_source=$script_dir/fastcalo_capture.cxx
 python_command=$(command -v python3) || fail "python3 is unavailable"
 env_command=$(command -v env) || fail "env is unavailable"
-[[ -r "$checker" && -r "$reference" && -r "$probe_source" ]] || fail "numerical validator resources are unavailable"
+[[ -r "$checker" && -r "$probe_source" ]] || fail "numerical validator resources are unavailable"
 
 project_dir=${FASTCALO_PROJECT_DIR:-$PWD}
 if [[ -z ${FASTCALO_PROJECT_DIR:-} && -d "$project_dir/FCS-GPU-Cuda" ]]; then
@@ -55,7 +59,8 @@ else
     summary_file=$runtime_logs/fastcalo-result.json
 fi
 runtime_logs=$(cd -- "$runtime_logs" && pwd -P)
-cp -- "$reference" "$runtime_logs/reference.json"
+if [[ $calls == *1* ]]; then cp -- "$reference" "$runtime_logs/reference.json"; fi
+if [[ $calls == *2* ]]; then cp -- "$second_reference" "$runtime_logs/reference-call2.json"; fi
 cp -- "$probe_source" "$runtime_logs/fastcalo_capture.cxx"
 reference=$runtime_logs/reference.json
 printf 'FastCalo validation artifacts: %s\n' "$runtime_logs"
@@ -136,12 +141,13 @@ run_mode() (
     set +e
     "$timeout_command" --foreground --kill-after=5s "$run_timeout" "$env_command" \
         "LD_PRELOAD=$probe" "FASTCALO_CAPTURE_PATH=$capture" \
-        "FASTCALO_CAPTURE_TOKEN=$token" "FASTCALO_CAPTURE_BACKEND=$mode" "$binary" \
+        "FASTCALO_CAPTURE_TOKEN=$token" "FASTCALO_CAPTURE_BACKEND=$mode" "FASTCALO_CAPTURE_CALLS=$calls" "$binary" \
         --nEvents 1 --seed 42 --debug 1 --pdgId 11 --energy 65536 --etaMin 0.2 \
         2>&1 | tee "$runtime_logs/$mode.log"
     statuses=("${PIPESTATUS[@]}")
     set -e
     "$python_command" -I "$checker" check --reference "$reference" --capture "$capture" \
+        --second-reference "$runtime_logs/reference-call2.json" --calls "$calls" \
         --backend "$mode" --token "$token" --process-exit "${statuses[0]}" --log-exit "${statuses[1]}" \
         --report "$runtime_logs/$mode-comparison.json"
 )
@@ -153,6 +159,6 @@ run_mode omp OFF ON
 omp_status=$?
 set -e
 "$python_command" -I "$checker" summarize --directory "$runtime_logs" --report "$summary_file" \
-    --cuda-exit "$cuda_status" --omp-exit "$omp_status"
+    --cuda-exit "$cuda_status" --omp-exit "$omp_status" --calls "$calls"
 printf '\nFastCalo validation passed: CUDA and mandatory OpenMP simulations completed.\n'
-printf 'Both cell maps match the 46-cell reference with absolute energy tolerance 0.01.\n'
+printf 'Both backends matched public call(s) %s with absolute energy tolerance 0.01.\n' "$calls"
