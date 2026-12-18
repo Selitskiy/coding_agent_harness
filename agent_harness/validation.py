@@ -137,6 +137,36 @@ def _stop_process_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+def _public_preparation_errors(result: dict) -> None:
+    """Stop retries only if every outstanding public check is blocked by infrastructure."""
+    report = result.get("numerical_validation") or {}
+    backends = report.get("backends")
+    if not isinstance(backends, dict) or result["status"] != "failed":
+        return
+    messages = {}
+    infrastructure_only = True
+    for key, name in (("cuda", "CUDA"), ("omp", "OpenMP")):
+        backend = backends.get(key)
+        if not isinstance(backend, dict):
+            infrastructure_only = False
+            continue
+        statuses = {row["backends"][key]["status"] for row in result["fidelity_tests"].values()
+                    if row["enabled"]}
+        if statuses == {"passed"} and backend.get("status") == "passed":
+            continue
+        if statuses != {"not_run"}:
+            infrastructure_only = False
+            continue
+        stage = str(backend.get("failure_stage") or "preparation").replace("_", " ")
+        reason = backend.get("reason") or "simulation did not start"
+        messages.setdefault(f"{stage}: {reason}", []).append(name)
+        if backend.get("infrastructure_failure") is not True:
+            infrastructure_only = False
+    if messages:
+        error = " | ".join(f"{' and '.join(names)} {message}" for message, names in messages.items())
+        result.update(error=error, infrastructure_failure=infrastructure_only)
+
+
 def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | None = None) -> dict:
     """Run one validator with separate logs, without reading an agent's output."""
     directory = (Path(attempt_dir) / "validation").resolve()
@@ -201,6 +231,7 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
                 report.get("status") != "passed" or report.get("fidelity_calls") != spec.fidelity_calls
                 or any(test["enabled"] and test["status"] != "passed" for test in result["fidelity_tests"].values())):
             result.update(status="failed", error="Missing or failed required public fidelity checks")
+        _public_preparation_errors(result)
     attach_validation_summary(result)
     try:
         (directory / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")

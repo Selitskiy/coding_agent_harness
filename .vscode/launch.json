@@ -19,6 +19,7 @@
       "name": "Agent state model: train",
       "type": "debugpy",
       "request": "launch",
+      "python": "${userHome}/pytorch-env/bin/python",
       "module": "agent_state_model",
       "cwd": "${workspaceFolder}",
       "args": [
@@ -26,23 +27,25 @@
         "--dataset",
         "${workspaceFolder}/agent_state_model/artifacts/dataset.pt",
         "--output",
-        "${workspaceFolder}/agent_state_model/artifacts/vscode-training",
+        "${workspaceFolder}/agent_state_model/artifacts/training",
         "--epochs",
         "20",
         "--batch-size",
-        "2",
+        "4",
         "--hidden-dim",
-        "32",
+        "128",
         "--cell-type",
         "gru",
         "--init-mode",
         "boundary",
+        "--init-boundaries",
+        "both",
         "--w-code",
         "0.1",
         "--w-result",
         "0.1",
         "--device",
-        "cpu"
+        "cuda:0"
       ],
       "console": "integratedTerminal",
       "justMyCode": true
@@ -51,6 +54,7 @@
       "name": "Agent state model: prepare dataset",
       "type": "debugpy",
       "request": "launch",
+      "python": "${userHome}/pytorch-env/bin/python",
       "module": "agent_state_model",
       "cwd": "${workspaceFolder}",
       "args": [
@@ -71,6 +75,7 @@
       "name": "Agent state model: export states",
       "type": "debugpy",
       "request": "launch",
+      "python": "${userHome}/pytorch-env/bin/python",
       "module": "agent_state_model",
       "cwd": "${workspaceFolder}",
       "args": [
@@ -78,7 +83,7 @@
         "--dataset",
         "${workspaceFolder}/agent_state_model/artifacts/dataset.pt",
         "--checkpoint",
-        "${workspaceFolder}/agent_state_model/artifacts/vscode-training/model.pt",
+        "${workspaceFolder}/agent_state_model/artifacts/training/model.pt",
         "--output",
         "${workspaceFolder}/agent_state_model/artifacts/vscode-states.pt"
       ],
@@ -89,6 +94,7 @@
       "name": "Agent state model: visualize trajectories",
       "type": "debugpy",
       "request": "launch",
+      "python": "${userHome}/pytorch-env/bin/python",
       "module": "agent_state_model",
       "cwd": "${workspaceFolder}",
       "args": [
@@ -107,6 +113,7 @@
       "name": "Agent state model: smoke test",
       "type": "debugpy",
       "request": "launch",
+      "python": "${userHome}/pytorch-env/bin/python",
       "module": "agent_state_model",
       "cwd": "${workspaceFolder}",
       "args": ["smoke-test"],

@@ -145,6 +145,7 @@
       "successful_marker": "All Tests Complete",
       "validation": {
         "command": ["/bin/bash", "./validation/fastcalo.sh"],
+        "env": {"FASTCALO_ROOT": "/home/atif/packages/root-6.30.04-gcc11.4"},
         "fidelity_calls": [1, 2],
         "timeout_seconds": 1800
       },

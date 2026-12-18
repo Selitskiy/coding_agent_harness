@@ -21,8 +21,10 @@ class ProviderRetryTests(unittest.TestCase):
         self.exp = dict(fixture.experiment, max_continue_loops=0, timeout_seconds=300)
         self.backend = fixture.backend
         self.write_backend()
-        self.sleep = self.enterContext(patch('agent_harness.runner._retry_sleep'))
-        self.enterContext(patch('agent_harness.runner.random.uniform', return_value=1))
+        patches = contextlib.ExitStack()
+        self.addCleanup(patches.close)
+        self.sleep = patches.enter_context(patch('agent_harness.runner._retry_sleep'))
+        patches.enter_context(patch('agent_harness.runner.random.uniform', return_value=1))
 
     def write_backend(self, *, tools=False, always=False, message='high demand'):
         self.backend.write_text(f'''import json, os, pathlib, sys

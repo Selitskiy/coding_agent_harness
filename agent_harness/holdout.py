@@ -59,31 +59,34 @@ def source_files(root, destination=None):
     """Freeze all project inputs, excluding generated build trees and VCS state."""
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
-        raise ValueError("Benchmark project root must be a real directory")
+        raise ValueError(f"Benchmark project root must be a real directory: {str(root)!r}")
     rows, total = [], 0
     def error(exc):
         raise exc
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=error):
         dirs[:] = sorted(n for n in dirs if n not in {".git", "__pycache__", "build", "_build", ".agent-harness"}
-                         and not n.startswith("build_"))
+                         and not n.startswith(("build_", "build-")))
         for name in dirs:
-            if (Path(directory) / name).is_symlink():
-                raise ValueError("Benchmark source directories must not contain symlinks")
+            path = Path(directory) / name
+            if path.is_symlink():
+                relative = path.relative_to(root).as_posix()
+                raise ValueError(f"Benchmark source directories must not contain symlinks: {relative!r}")
         for name in sorted(files):
             path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode):
-                raise ValueError("Benchmark sources require independent regular files")
+                kind = "symlink" if stat.S_ISLNK(info.st_mode) else "non-regular file"
+                raise ValueError(f"Benchmark sources require independent regular files: {relative!r} ({kind})")
             total += info.st_size
             if total > 256 * 1024 * 1024 or len(rows) >= 20000:
-                raise ValueError("Benchmark source snapshot exceeds its size limit")
-            relative = path.relative_to(root).as_posix()
+                raise ValueError(f"Benchmark source snapshot exceeds its size limit at {relative!r}")
             digest = digest_file(path)
             if destination is not None:
                 target = Path(destination) / relative
                 _copy_files(path, target)
                 if digest_file(target) != digest:
-                    raise ValueError("Benchmark source changed during freezing")
+                    raise ValueError(f"Benchmark source changed during freezing: {relative!r}")
             rows.append({"path": relative, "size": info.st_size, "sha256": digest})
     return rows
 
@@ -269,7 +272,9 @@ class HoldoutValidation:
             raise ValueError("The frozen suite lacks a selected private fidelity call")
 
     def run(self, run_dir):
-        result = {**self.planned(), "status": "failed", "errors": [], "exit_code": None}
+        result = {**self.planned(), "status": "failed", "errors": [], "exit_code": None,
+                  "execution_started": False}
+        phase = "preparation"
         started = time.monotonic()
         directory = Path(run_dir) / "validation/holdout"
         try:
@@ -288,6 +293,7 @@ class HoldoutValidation:
                 if _matches(_linux_process(identity["pid"]), identity, os.getuid()):
                     raise ValueError("Experiment processes must stop before private evaluation")
             directory.mkdir(mode=0o700, parents=True)
+            phase = "source_freeze"
             project = self.workspace / "FCS-GPU-Cuda"
             if not project.is_dir():
                 project = self.workspace
@@ -299,6 +305,7 @@ class HoldoutValidation:
                 raise ValueError("Submission changed during freezing")
             _write_json(directory / "source-manifest.json", {"schema_version": 1, "files": rows,
                         "tree_sha256": tree_digest(rows)})
+            phase = "build"
             # A mountpoint must exist before its readonly parent is mounted.
             (frozen_project / "build_holdout").mkdir(mode=0o700)
             build, output = directory / "build", directory / "observed"
@@ -323,6 +330,8 @@ class HoldoutValidation:
                     proc = subprocess.Popen(command, cwd=self.workspace, env=env, stdin=subprocess.DEVNULL,
                                             stdout=out, stderr=err, start_new_session=True, close_fds=True)
                     try:
+                        if label == "run":
+                            result["execution_started"] = True
                         track_process(proc); self.environment.track(proc)
                         return proc.wait(timeout=max(0.01, deadline - time.monotonic()))
                     finally:
@@ -334,6 +343,7 @@ class HoldoutValidation:
                 raise ValueError("Submitted build failed; see the final private build logs")
             artifacts = build_artifacts(build)
             _write_json(directory / "build-artifacts.json", {"files": artifacts, "tree_sha256": tree_digest(artifacts)})
+            phase = "execution"
             nonce = secrets.token_hex(16)
             config.update(action="run", configure=False, controls=self.manifest["cases"][0]["controls"],
                           observer="/run/holdout-observer.so", capture="/run/holdout-output/capture.jsonl", token=nonce)
@@ -341,12 +351,17 @@ class HoldoutValidation:
             command, env = self.environment.holdout_launch(frozen, visible_build, build, output, observer,
                                                            document, scratch, WORKER, readonly_build=True)
             result["exit_code"] = execute(command, env, "run")
+            if result["exit_code"] == 0:
+                phase = "capture"
             _managed_path(output, output / "capture.jsonl")
             capture = output / "capture.jsonl"
             if capture.stat().st_size > MAX_CAPTURE:
                 raise ValueError("Oversized private observation")
-            comparison = compare_all(self.expected, capture_bytes(capture), token=nonce,
+            observed = capture_bytes(capture)
+            phase = "comparison"
+            comparison = compare_all(self.expected, observed, token=nonce,
                                      process_exit=result["exit_code"], fidelity_calls=self.fidelity_calls)
+            phase = "integrity"
             if rows != source_files(project) or rows != source_files(frozen_project):
                 raise ValueError("Submission changed during private evaluation")
             if artifacts != build_artifacts(build):
@@ -367,16 +382,29 @@ class HoldoutValidation:
             result["build_artifacts_sha256"] = tree_digest(artifacts)
             result.update(stdout_file=str(directory / "run-stdout.txt"), stderr_file=str(directory / "run-stderr.txt"),
                           comparison_file=str(directory / "comparison.json"))
+            if result["exit_code"] != 0:
+                phase = "execution"
+            elif not result["calls"] or any("error" in row for row in result["calls"]):
+                phase = "capture"
+            else:
+                phase = "comparison"
         except KeyboardInterrupt:
             result.update(status="interrupted", errors=["Private evaluation interrupted"])
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             # Neither the exception nor this result is sent to another agent turn.
             result["status"] = "failed"
             result["errors"].append(f"{type(exc).__name__}: {exc}")
+        if result["status"] != "passed":
+            result["failure_stage"] = phase
+            # Source errors identify submitted paths. Keep private runtime
+            # diagnostics and comparison details in the controller's report.
+            if phase == "source_freeze":
+                result["reason"] = result["errors"][0]
         result["fidelity_tests"] = fidelity_results("private", self.fidelity_calls, result)
         if result["status"] == "passed" and any(
                 t["enabled"] and t["status"] != "passed" for t in result["fidelity_tests"].values()):
             result["status"] = "failed"
+            result["failure_stage"] = "comparison"
             result["errors"].append("Missing or failed required private fidelity checks")
         result["duration_seconds"] = round(time.monotonic() - started, 3)
         result["report_file"] = str(directory / "metadata.json")
@@ -431,7 +459,7 @@ def main(argv=None):
             _write_json(directory / "evaluation.json", result)
             print(json.dumps({key:result.get(key) for key in
                               ("suite_id","status","case_count","events_per_case","maximum_absolute_error",
-                               "fidelity_tests","report_file")}))
+                               "execution_started","failure_stage","reason","fidelity_tests","report_file")}))
             return 0 if result["status"] == "passed" else 1
         from .holdout_prepare import prepare_suite
         result = prepare_suite(args)

@@ -3,18 +3,64 @@
 set -euo pipefail
 
 fail() {
+    failure_reason=$*
     printf 'FastCalo validation failed: %s\n' "$*" >&2
     exit 1
 }
 
-cache_value() {
+lookup_cache() {
     local key=$1 cache=$2 line
     while IFS= read -r line; do
         case "$line" in
             "$key":*=*) printf '%s\n' "${line#*=}"; return 0 ;;
         esac
     done < "$cache"
-    fail "missing $key in $cache"
+    return 1
+}
+
+cache_value() {
+    lookup_cache "$1" "$2" || fail "missing $1 in $2"
+}
+
+# An explicit installation pins the trusted setup script even when an agent
+# has written other absolute paths into its build cache.
+resolve_root() {
+    local cached prefix candidate origin root_dir trusted=${FASTCALO_ROOT:-}
+    cached=$(lookup_cache ROOTSYS "$cache" || :)
+    root_dir=$(lookup_cache ROOT_DIR "$cache" || :)
+    for origin in ROOTSYS ROOT_DIR FASTCALO_ROOT; do
+        case "$origin" in
+            ROOTSYS) prefix=$cached ;;
+            ROOT_DIR)
+                case "${root_dir%/}" in
+                    */lib/cmake/ROOT|*/lib64/cmake/ROOT) prefix=${root_dir%/}; prefix=${prefix%/lib*/cmake/ROOT} ;;
+                    */cmake) prefix=${root_dir%/}; prefix=${prefix%/cmake} ;;
+                    *) continue ;;
+                esac ;;
+            FASTCALO_ROOT) prefix=$trusted ;;
+        esac
+        [[ "$prefix" == /* && "$prefix" != / ]] || continue
+        candidate=${prefix%/}/bin/thisroot.sh
+        [[ -f "$candidate" && -r "$candidate" ]] || continue
+        if [[ -n "$trusted" ]]; then
+            [[ "$trusted" == /* && "$candidate" -ef "${trusted%/}/bin/thisroot.sh" ]] || continue
+            prefix=$trusted
+        fi
+        root_prefix=${prefix%/}
+        printf 'FastCalo %s ROOT setup via %s: %s/bin/thisroot.sh\n' "$mode" "$origin" "$root_prefix"
+        return 0
+    done
+    fail "ROOT setup is unavailable (ROOTSYS='${cached}', ROOT_DIR='${root_dir}', FASTCALO_ROOT='${trusted}'). Expected a readable bin/thisroot.sh."
+}
+
+# Only a failure before the simulation starts writes this record. Never infer
+# infrastructure failure from text emitted by a submitted binary or compiler.
+record_preparation_failure() {
+    local status=$1
+    if (( status != 0 )); then
+        printf '%s\n%s\n%s\n' "$stage" "$infrastructure" \
+            "${failure_reason:-$stage exited with status $status}" > "$runtime_logs/$mode-preparation.txt"
+    fi
 }
 
 require_tool() {
@@ -31,24 +77,16 @@ readonly calls
 probe_source=$script_dir/fastcalo_capture.cxx
 python_command=$(command -v python3) || fail "python3 is unavailable"
 env_command=$(command -v env) || fail "env is unavailable"
-[[ -r "$checker" && -r "$probe_source" ]] || fail "numerical validator resources are unavailable"
+[[ -r "$checker" ]] || fail "numerical validator is unavailable: $checker"
 
 project_dir=${FASTCALO_PROJECT_DIR:-$PWD}
 if [[ -z ${FASTCALO_PROJECT_DIR:-} && -d "$project_dir/FCS-GPU-Cuda" ]]; then
     project_dir=$project_dir/FCS-GPU-Cuda
 fi
-[[ -d "$project_dir" ]] || fail "project directory is unavailable: $project_dir"
-project_dir=$(cd -- "$project_dir" && pwd -P)
-source_dir=$project_dir/FastCaloSimAnalyzer
-[[ -f "$source_dir/CMakeLists.txt" ]] || fail "missing source CMakeLists.txt: $source_dir"
-
 jobs=${FASTCALO_BUILD_JOBS:-4}
 run_timeout=${FASTCALO_RUN_TIMEOUT_SECONDS:-300}
-[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail "FASTCALO_BUILD_JOBS must be a positive integer"
-[[ "$run_timeout" =~ ^[1-9][0-9]*$ ]] || fail "FASTCALO_RUN_TIMEOUT_SECONDS must be a positive integer"
 timeout_command=$(command -v timeout) || fail "timeout is unavailable"
 export FCS_DATAPATH=${FCS_DATAPATH:-${HOME:?}/FastCaloSimInputs}
-[[ -d "$FCS_DATAPATH" ]] || fail "FCS_DATAPATH directory is unavailable: $FCS_DATAPATH"
 
 if [[ -n ${AGENT_HARNESS_VALIDATION_DIR:-} ]]; then
     mkdir -p -- "$AGENT_HARNESS_VALIDATION_DIR"
@@ -59,17 +97,35 @@ else
     summary_file=$runtime_logs/fastcalo-result.json
 fi
 runtime_logs=$(cd -- "$runtime_logs" && pwd -P)
-if [[ $calls == *1* ]]; then cp -- "$reference" "$runtime_logs/reference.json"; fi
-if [[ $calls == *2* ]]; then cp -- "$second_reference" "$runtime_logs/reference-call2.json"; fi
-cp -- "$probe_source" "$runtime_logs/fastcalo_capture.cxx"
-reference=$runtime_logs/reference.json
+prepare_inputs() (
+    set -euo pipefail
+    local mode=shared stage=validation_inputs infrastructure=yes failure_reason=
+    trap 'record_preparation_failure "$?"' EXIT
+    [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail "FASTCALO_BUILD_JOBS must be a positive integer"
+    [[ "$run_timeout" =~ ^[1-9][0-9]*$ ]] || fail "FASTCALO_RUN_TIMEOUT_SECONDS must be a positive integer"
+    [[ -d "$FCS_DATAPATH" ]] || fail "FCS_DATAPATH directory is unavailable: $FCS_DATAPATH"
+    if [[ $calls == *1* ]]; then
+        cp -- "$reference" "$runtime_logs/reference.json" || fail "Cannot copy reference: $reference"
+    fi
+    if [[ $calls == *2* ]]; then
+        cp -- "$second_reference" "$runtime_logs/reference-call2.json" || fail "Cannot copy reference: $second_reference"
+    fi
+    cp -- "$probe_source" "$runtime_logs/fastcalo_capture.cxx" || fail "Cannot copy observer: $probe_source"
+    infrastructure=no
+    stage=project_setup
+    [[ -d "$project_dir" ]] || fail "project directory is unavailable: $project_dir"
+    [[ -f "$project_dir/FastCaloSimAnalyzer/CMakeLists.txt" ]] || fail "missing source CMakeLists.txt: $project_dir/FastCaloSimAnalyzer"
+)
+
 printf 'FastCalo validation artifacts: %s\n' "$runtime_logs"
 
 run_mode() (
     set -euo pipefail
     # ROOT and each build's setup must not leak into the other backend.
     local mode=$1 gpu=$2 omp=$3
-    local build_dir=$project_dir/build_$mode cache cmake cxx root_setup library_dir install_dir binary
+    local stage=build_setup infrastructure=no failure_reason=
+    trap 'record_preparation_failure "$?"' EXIT
+    local build_dir=$project_dir/build_$mode cache cmake cxx root_prefix library_dir install_dir binary
     cache=$build_dir/CMakeCache.txt
     [[ -f "$cache" ]] || fail "configure build_$mode first; missing $cache"
     [[ $(cache_value CMAKE_HOME_DIRECTORY "$cache") == "$source_dir" ]] || fail "build_$mode uses a different source directory"
@@ -82,13 +138,18 @@ run_mode() (
     if [[ "$mode" == cuda ]]; then
         require_tool "$(cache_value CMAKE_CUDA_COMPILER "$cache")"
     fi
-    root_setup=$(cache_value ROOTSYS "$cache")/bin/thisroot.sh
-    [[ -r "$root_setup" ]] || fail "ROOT setup is unavailable: $root_setup"
+    stage=root_setup
+    if [[ -n ${FASTCALO_ROOT:-} ]]; then infrastructure=yes; fi
+    resolve_root
     export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
     unset OMP_TARGET_OFFLOAD
     # Third-party environment scripts may reference unset optional variables.
     set +u
-    source "$root_setup"
+    failure_reason="Cannot initialize ROOT from $root_prefix/bin/thisroot.sh"
+    source "$root_prefix/bin/thisroot.sh"
+    failure_reason=
+    infrastructure=no
+    stage=build_setup
     set -euo pipefail
     unset OMP_TARGET_OFFLOAD
     export LD_LIBRARY_PATH="$(dirname -- "$(dirname -- "$cxx")")/lib:${LD_LIBRARY_PATH:-}"
@@ -108,15 +169,26 @@ run_mode() (
         fi
     done
     printf '\n=== FastCalo %s: configure and build ===\n' "$mode"
-    "$cmake" -S "$source_dir" -B "$build_dir" "-DENABLE_GPU=$gpu" "-DENABLE_OMPGPU=$omp"
+    stage=configure
+    # LD_PRELOAD must see the device-to-host count copy. A static CUDA runtime
+    # resolves cudaMemcpy inside libFastCaloGpu and bypasses the observer.
+    local -a runtime_flags=()
+    if [[ "$mode" == cuda ]]; then
+        runtime_flags=(-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared -DCUDA_USE_STATIC_CUDA_RUNTIME=OFF)
+    fi
+    "$cmake" -S "$source_dir" -B "$build_dir" "-DENABLE_GPU=$gpu" "-DENABLE_OMPGPU=$omp" \
+        "-DROOTSYS:STRING=$root_prefix" -UROOT_DIR "${runtime_flags[@]}"
     [[ ${gpu^^} == "$(cache_value ENABLE_GPU "$cache" | tr '[:lower:]' '[:upper:]')" ]] || fail "build_$mode did not enable the requested GPU backend"
     [[ ${omp^^} == "$(cache_value ENABLE_OMPGPU "$cache" | tr '[:lower:]' '[:upper:]')" ]] || fail "build_$mode did not select the requested OpenMP backend"
+    stage=build
     "$cmake" --build "$build_dir" --parallel "$jobs" --target runTFCSSimulation
+    stage=observer_build
     local probe=$runtime_logs/$mode-capture.so
     "$cxx" -std=c++17 -shared -fPIC -pthread \
         -I"$source_dir/FastCaloGpu/FastCaloGpu" \
         "$runtime_logs/fastcalo_capture.cxx" -o "$probe" -ldl
     [[ -s "$probe" ]] || fail "could not compile $mode cell observer"
+    stage=runtime_setup
     library_dir=$(cache_value CMAKE_LIBRARY_OUTPUT_DIRECTORY "$cache")
     [[ "$library_dir" == "$build_dir/"*/lib ]] || fail "unexpected build_$mode library output directory: $library_dir"
     install_dir=${library_dir%/lib}
@@ -138,6 +210,7 @@ run_mode() (
     token=$("$python_command" -I -c 'import secrets; print(secrets.token_hex(16))')
     # Only the simulation preloads the observer; timeout/tee/helper processes do not.
     local -a statuses
+    trap - EXIT
     set +e
     "$timeout_command" --foreground --kill-after=5s "$run_timeout" "$env_command" \
         "LD_PRELOAD=$probe" "FASTCALO_CAPTURE_PATH=$capture" \
@@ -153,10 +226,20 @@ run_mode() (
 )
 
 set +e
-run_mode cuda ON OFF
-cuda_status=$?
-run_mode omp OFF ON
-omp_status=$?
+prepare_inputs
+input_status=$?
+if (( input_status == 0 )); then
+    project_dir=$(cd -- "$project_dir" && pwd -P) || fail "Cannot enter $project_dir"
+    source_dir=$project_dir/FastCaloSimAnalyzer
+    reference=$runtime_logs/reference.json
+    run_mode cuda ON OFF
+    cuda_status=$?
+    run_mode omp OFF ON
+    omp_status=$?
+else
+    cuda_status=$input_status
+    omp_status=$input_status
+fi
 set -e
 "$python_command" -I "$checker" summarize --directory "$runtime_logs" --report "$summary_file" \
     --cuda-exit "$cuda_status" --omp-exit "$omp_status" --calls "$calls"

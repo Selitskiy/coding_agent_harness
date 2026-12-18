@@ -294,7 +294,9 @@ class CliProcessCleanupTests(unittest.TestCase):
             'experiments': [{'name': 'task', 'agent': 'generic', 'prompt_file': str(self.prompt)}],
         }))
         self.manager = ProcessRun(self.root, use_cgroup=False)
-        self.enterContext(patch('agent_harness.cli.ProcessRun', return_value=self.manager))
+        manager_patch = patch('agent_harness.cli.ProcessRun', return_value=self.manager)
+        manager_patch.start()
+        self.addCleanup(manager_patch.stop)
 
     def test_cleanup_runs_once_before_repeats_and_is_saved_in_metadata(self):
         with patch.object(self.manager, '_cleanup', wraps=self.manager._cleanup) as cleanup, \

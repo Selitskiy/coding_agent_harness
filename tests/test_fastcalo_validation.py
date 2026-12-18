@@ -8,6 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agent_harness.cli import render_result
+from agent_harness.fidelity import attach_fidelity
+from agent_harness.validation import resolve_validation, run_validation
+
 
 VALIDATOR = Path(__file__).resolve().parents[1] / "configs/validation/fastcalo.sh"
 REFERENCE = VALIDATOR.with_name("fastcalo_reference_seed42.json")
@@ -133,7 +137,7 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
 
     def validate(self, **overrides):
         environment = os.environ.copy()
-        for name in ("FASTCALO_PROJECT_DIR", "FASTCALO_RUN_TIMEOUT_SECONDS", "VALIDATOR_FAIL_BUILD",
+        for name in ("FASTCALO_PROJECT_DIR", "FASTCALO_ROOT", "FASTCALO_RUN_TIMEOUT_SECONDS", "VALIDATOR_FAIL_BUILD",
                      "VALIDATOR_FAIL_RUN", "VALIDATOR_NO_MARKER", "VALIDATOR_MISLEADING_MARKER", "VALIDATOR_SLEEP",
                      "VALIDATOR_NO_CELLS", "VALIDATOR_BAD_ENERGY", "VALIDATOR_SEVEN_CELLS", "VALIDATOR_NO_FOOTER"):
             environment.pop(name, None)
@@ -147,6 +151,103 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
     def events(self):
         return [json.loads(line) for line in self.record.read_text().splitlines()] if self.record.exists() else []
 
+    def set_cuda_root(self, *entries):
+        cache = self.project / "build_cuda/CMakeCache.txt"
+        lines = [line for line in cache.read_text().splitlines() if not line.startswith(("ROOTSYS:", "ROOT_DIR:"))]
+        cache.write_text("\n".join([*lines, *entries]) + "\n")
+
+    def managed_validation(self, **overrides):
+        env = dict(FCS_DATAPATH=str(self.data), VALIDATOR_RECORD=str(self.record),
+                   VALIDATOR_REFERENCE=str(REFERENCE), VALIDATOR_STUB_SO=str(self.stub), FASTCALO_ROOT="")
+        env.update(overrides)
+        spec = resolve_validation({"validation": {"command": ["/bin/bash", str(VALIDATOR)],
+                                                  "env": env}}, self.root, self.root)
+        result = run_validation(spec, self.root)
+        self.assertEqual(json.loads((self.root / "validation/metadata.json").read_text()), result)
+        return result
+
+    def test_root_dir_recovers_empty_missing_and_stale_rootsys(self):
+        root = self.root_setup.parent.parent
+        for entries, layout in ((["ROOTSYS:STRING="], "cmake"), ([], "lib/cmake/ROOT"),
+                                (["ROOTSYS:STRING=/nonexistent"], "lib64/cmake/ROOT")):
+            with self.subTest(layout=layout):
+                self.set_cuda_root(*entries, f"ROOT_DIR:PATH={root}/{layout}/")
+                result = self.validate(FASTCALO_ROOT=str(root))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("cuda ROOT setup via ROOT_DIR", result.stdout)
+                self.assertIn(f"-DROOTSYS:STRING={root}", self.events()[-6]["argv"])
+                self.assertIn("omp ROOT setup via ROOTSYS", result.stdout)
+
+    def test_configured_root_pins_the_setup_script_and_handles_absent_cache_keys(self):
+        other = self.root / "untrusted"
+        (other / "bin").mkdir(parents=True)
+        (other / "bin/thisroot.sh").write_text("exit 99\n")
+        for entries in ([], [f"ROOTSYS:STRING={other}", f"ROOT_DIR:PATH={other}/cmake"]):
+            self.set_cuda_root(*entries)
+            result = self.validate(FASTCALO_ROOT=str(self.root_setup.parent.parent))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("cuda ROOT setup via FASTCALO_ROOT", result.stdout)
+
+    def test_unresolved_cache_is_retryable_and_keeps_other_backend_measurements(self):
+        self.set_cuda_root("ROOTSYS:STRING=", "ROOT_DIR:PATH=relative/cmake")
+        validation = self.managed_validation()
+        self.assertEqual(validation["status"], "failed")
+        self.assertFalse(validation["infrastructure_failure"])
+        self.assertIn("ROOT setup is unavailable", validation["error"])
+        result = dict(validation=validation, status="validation_failed", exit_code=0, duration_seconds=1,
+                      task_status="failed", run_dir=str(self.root))
+        attach_fidelity(result, [1, 2], [])
+        text = render_result("fixture", result)
+        self.assertIn("Validation error: CUDA root setup", text)
+        self.assertIn("ROOT setup is unavailable", text)
+        self.assertIn("Task status: FAILURE", text)
+        self.assertNotIn("?/46", text)
+        for n in (1, 2):
+            row = validation["fidelity_tests"][f"public_call_{n}"]
+            self.assertEqual(row["status"], "not_run")
+            self.assertEqual(row["backends"]["cuda"]["failure_stage"], "root_setup")
+            self.assertIn(f"Public call {n}: NOT RUN — CUDA NOT RUN (root setup) | OpenMP PASSED", text)
+
+    def test_trusted_root_failure_and_shared_input_failure_stop_retries(self):
+        for env, stage in (({"FASTCALO_ROOT": str(self.root / "missing")}, "root_setup"),
+                           ({"FCS_DATAPATH": str(self.root / "missing")}, "validation_inputs")):
+            with self.subTest(stage=stage):
+                validation = self.managed_validation(**env)
+                self.assertTrue(validation["infrastructure_failure"])
+                for backend in validation["numerical_validation"]["backends"].values():
+                    self.assertFalse(backend["execution_started"])
+                    self.assertEqual(backend["failure_stage"], stage)
+                self.assertTrue(all(row["status"] == "not_run" for row in validation["fidelity_tests"].values()))
+        self.assertFalse(self.events())
+
+    def test_unusable_trusted_setup_explains_failure_in_terminal(self):
+        self.root_setup.write_text("return 7\n")
+        validation = self.managed_validation(FASTCALO_ROOT=str(self.root_setup.parent.parent))
+        self.assertTrue(validation["infrastructure_failure"])
+        result = dict(validation=validation, status="validation_failed", exit_code=0, duration_seconds=1,
+                      task_status="failed", run_dir=str(self.root))
+        attach_fidelity(result, [1, 2], [])
+        text = render_result("fixture", result)
+        self.assertEqual(text.count("Cannot initialize ROOT from"), 1)
+        self.assertIn(str(self.root_setup), text)
+        self.assertIn("Agent retries stopped", text)
+        self.assertIn("Task status: FAILURE (public validation blocked by infrastructure)", text)
+
+    def test_submission_errors_stay_retryable_even_if_root_is_unavailable(self):
+        (self.project / "build_cuda/CMakeCache.txt").unlink()
+        validation = self.managed_validation(FASTCALO_ROOT=str(self.root / "missing"))
+        self.assertFalse(validation["infrastructure_failure"])
+        self.assertIn("configure build_cuda first", validation["error"])
+
+    def test_real_numerical_failure_takes_priority_over_unexecuted_backend(self):
+        self.set_cuda_root()
+        validation = self.managed_validation(VALIDATOR_BAD_ENERGY="omp")
+        first = validation["fidelity_tests"]["public_call_1"]
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["backends"]["cuda"]["status"], "not_run")
+        self.assertEqual(first["backends"]["omp"]["status"], "failed")
+        self.assertEqual(validation["fidelity_tests"]["public_call_2"]["status"], "not_run")
+
     def test_reconfigures_builds_and_runs_both_backends_with_mandatory_openmp(self):
         result = self.validate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -158,6 +259,8 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
             if event["event"] == "configure":
                 self.assertIn(f"-DENABLE_GPU={'ON' if mode == 'cuda' else 'OFF'}", event["argv"])
                 self.assertIn(f"-DENABLE_OMPGPU={'ON' if mode == 'omp' else 'OFF'}", event["argv"])
+                for flag in ("-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared", "-DCUDA_USE_STATIC_CUDA_RUNTIME=OFF"):
+                    self.assertEqual(flag in event["argv"], mode == "cuda")
             elif event["event"] == "run":
                 self.assertEqual(event["argv"], ["--nEvents", "1", "--seed", "42", "--debug", "1",
                                                  "--pdgId", "11", "--energy", "65536", "--etaMin", "0.2"])
@@ -186,6 +289,10 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([event["mode"] for event in self.events() if event["event"] == "run"], ["omp"])
         self.assertNotIn("validation passed", result.stdout)
+        cuda = json.loads((self.root / "validation/fastcalo-result.json").read_text())["backends"]["cuda"]
+        self.assertEqual(cuda["status"], "not_run")
+        self.assertEqual(cuda["failure_stage"], "build")
+        self.assertFalse(cuda["infrastructure_failure"])
 
     def test_nonzero_runtime_fails_even_after_completion_marker(self):
         result = self.validate(VALIDATOR_FAIL_RUN="omp")

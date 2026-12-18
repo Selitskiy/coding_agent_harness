@@ -507,11 +507,43 @@ def _cell_edges(indices):
     return [2 * indices[0] - middle[0], *middle, 2 * indices[-1] - middle[-1]]
 
 
+def _draw_pca_endpoints(axis, projected, dimensions):
+    """Keep endpoints above the paths, including in the static 3D projection."""
+    from matplotlib import patheffects
+
+    starts, ends = {}, {}
+    for row in projected:
+        for index, groups in ((0, starts), (-1, ends)):
+            position = tuple(row["points"][index]["coordinates"][:dimensions])
+            groups.setdefault(position, []).append(row["color"])
+
+    # Line markers support the same point sizes, draw order and white halo on
+    # both axes. 3D scatter collections can be depth-shaded and reordered.
+    outline = dict(linestyle="none", markeredgecolor="black", markeredgewidth=1.05,
+                   path_effects=[patheffects.withStroke(linewidth=3.6, foreground="white")])
+    for position, colors in starts.items():
+        coords = [[value] for value in position]
+        size = 15 if position in ends else 11
+        axis.plot(*coords, marker="o", markersize=size, zorder=4, **outline,
+                  markerfacecolor=colors[0] if len(colors) == 1 else "white")
+        if len(colors) == 1:
+            axis.plot(*coords, marker="o", markersize=size - 4, zorder=5, linestyle="none",
+                      markeredgewidth=0, markerfacecolor="white")
+    for position, colors in ends.items():
+        # A singleton or closed path needs room for both symbols at one point.
+        size = 5 if position in starts else 9
+        split = dict(fillstyle="left", markerfacecoloralt=colors[1]) if len(colors) == 2 else {}
+        axis.plot(*[[value] for value in position], marker="D", markersize=size, zorder=6,
+                  markerfacecolor=colors[0], **outline, **split)
+    return len(starts) == 1 and len(projected) > 1
+
+
 def _render_static(projected, pca, manifest, output, title, time_axis, dpi, distance=None):
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
+        from matplotlib.lines import Line2D
     except ImportError as exc:
         raise ValueError("Static visualization needs Matplotlib. Install .[state-model-visualization].") from exc
     labels = [f"PC{i + 1} ({float(v):.1%})" for i, v in enumerate(pca["explained_variance_ratio"])]
@@ -528,14 +560,12 @@ def _render_static(projected, pca, manifest, output, title, time_axis, dpi, dist
                             label=row["label"])
             handles.append(line)
             xyz.plot(coords[:, 0], coords[:, 1], coords[:, 2], color=row["color"], linewidth=.9, alpha=.8)
-            for index, marker, fill in ((0, "o", "white"), (-1, "D", row["color"])):
-                xy.scatter(coords[index, 0], coords[index, 1], marker=marker, s=42,
-                           facecolor=fill, edgecolor=row["color"], zorder=4)
-                xyz.scatter(*coords[index], marker=marker, s=30, facecolor=fill, edgecolor=row["color"])
             present = [p for p in points if p["prediction_mse"] is not None]
             if present:
                 timeline.plot([p["timeline_x"] for p in present], [p["prediction_mse"] for p in present],
                               color=row["color"], linewidth=.9, alpha=.85)
+        _draw_pca_endpoints(xy, projected, 2)
+        shared_start = _draw_pca_endpoints(xyz, projected, 3)
         xy.set(title="Shared PCA · 2D", xlabel=labels[0], ylabel=labels[1], aspect="equal")
         xyz.set(title="Shared PCA · 3D", xlabel=labels[0], ylabel=labels[1], zlabel=labels[2])
         timeline.set(title="Next-observation prediction error", ylabel="Prediction MSE (embedding space)",
@@ -571,8 +601,12 @@ def _render_static(projected, pca, manifest, output, title, time_axis, dpi, dist
                  "PCA is a projection of one learned latent space; 2D/3D distances do not establish semantic equivalence.", fontsize=8)
         fig.subplots_adjust(left=.07, right=.77, bottom=.1, top=.87, hspace=.35, wspace=.35)
         limit = min(len(handles), 60)
-        fig.legend(handles[:limit], [r["label"] for r in projected[:limit]], bbox_to_anchor=(.79, .9),
-                   loc="upper left", fontsize=7, frameon=False)
+        key = [Line2D([], [], linestyle="none", marker="o", markerfacecolor="white",
+                      markeredgecolor="black", markersize=8, label="Shared start" if shared_start else "Start"),
+               Line2D([], [], linestyle="none", marker="D", markerfacecolor="0.4",
+                      markeredgecolor="black", markersize=6, label="End (run color)")]
+        fig.legend(handles=[*handles[:limit], *key], bbox_to_anchor=(.79, .9),
+                   loc="upper left", fontsize=7, frameon=False, labelspacing=.7)
         if limit < len(handles):
             fig.text(.79, .025, f"Legend: first {limit}/{len(handles)} runs. Use --run to focus.", fontsize=8)
         try:

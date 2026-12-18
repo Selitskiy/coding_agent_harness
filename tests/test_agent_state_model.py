@@ -76,6 +76,81 @@ class StateModelTests(unittest.TestCase):
         self.assertFalse(batch["cf_mask"].any())
         self.assertTrue(torch.equal(before, scaler["code"]["mean"]))
 
+    def test_initial_selection_hides_values_and_masks_for_both_cells(self):
+        from agent_state_model.model import AgentStateModel
+        torch.manual_seed(7)
+        x, lengths = torch.randn(2, 3, 4), torch.tensor([3, 2])
+        c0, r0 = torch.randn(2, 2), torch.randn(2, 3)
+        for cell in ("gru", "rnn"):
+            for choice in ("both", "code", "result", "none"):
+                with self.subTest(cell=cell, choice=choice):
+                    model = AgentStateModel(4, 2, 3, 8, cell_type=cell, init_boundaries=choice, boundary_masks=True)
+                    baseline = model(x, lengths, c0, r0)["h"]
+                    for key, value in (("code", c0), ("result", r0)):
+                        enabled = choice in ("both", key)
+                        changed = model(x, lengths, c0 + 2 if key == "code" else c0,
+                                        r0 + 2 if key == "result" else r0)["h"]
+                        mask = {"c0_mask" if key == "code" else "r0_mask": torch.zeros_like(value, dtype=torch.bool)}
+                        missing = model(x, lengths, c0, r0, **mask)["h"]
+                        self.assertEqual(not torch.equal(baseline, changed), enabled)
+                        self.assertEqual(not torch.equal(baseline, missing), enabled)
+                    if choice == "none":
+                        self.assertTrue(torch.equal(baseline[:, 0], model.cell(x[:, 0], torch.zeros(2, 8))))
+        with self.assertRaisesRegex(ValueError, "init_boundaries"):
+            AgentStateModel(4, 2, 3, init_boundaries="unknown")
+
+    def test_explicit_seed_modes_override_initial_selection(self):
+        from agent_state_model.model import AgentStateModel
+        x = torch.randn(1, 2, 4)
+        for mode in ("zero", "learned"):
+            for choice in ("both", "code", "result", "none"):
+                with self.subTest(mode=mode, choice=choice):
+                    model = AgentStateModel(4, 2, 3, 8, init_mode=mode, init_boundaries=choice)
+                    with torch.no_grad():
+                        model.initial_shared.fill_(1.)
+                    state = model(x, torch.tensor([2]), torch.rand(1, 2), torch.rand(1, 3))["h"][:, 0]
+                    seed = torch.full((1, 8), float(mode == "learned"))
+                    self.assertTrue(torch.equal(state, model.cell(x[:, 0], seed)))
+
+    def test_train_all_initial_and_terminal_selections_from_one_dataset(self):
+        from agent_state_model.cli import main, parser
+        self.assertEqual(parser().parse_args(["train"]).init_boundaries, "both")
+        sample = self.sample("one")
+        sample["r0_mask"][:] = True
+        sample["c0"][:] = 700.
+        sample["r0"][:] = 900.
+        data = {"schema_version": 1, "samples": [sample], "embedding": {"dimension": 16},
+                "code_features": ["lines"], "result_features": ["error"]}
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            dataset = root / "dataset.pt"
+            torch.save(data, dataset)
+            for choice in ("both", "code", "result", "none"):
+                for code, result in ((0., 0.), (.1, 0.), (0., .1), (.1, .1)):
+                    with self.subTest(choice=choice, code=code, result=result):
+                        args = ["train", "--dataset", str(dataset), "--output", str(root), "--epochs", "1",
+                                "--validation-fraction", "0", "--test-fraction", "0", "--hidden-dim", "8",
+                                "--init-boundaries", choice, "--w-code", str(code), "--w-result", str(result)]
+                        self.assertEqual(main(args), 0)
+                        saved = torch.load(root / "model.pt", weights_only=True)
+                        metrics = json.loads((root / "metrics.json").read_text())
+                        self.assertEqual(saved["architecture"]["init_boundaries"], choice)
+                        self.assertEqual(saved["architecture"], metrics["architecture"])
+                        self.assertEqual(saved["weights"], metrics["weights"])
+                        for key in ("code", "result"):
+                            stats = saved["scaler"][key]
+                            self.assertEqual(stats["observed_count"].item(), 1 + int(choice in ("both", key)))
+                        losses = metrics["train"]
+                        self.assertEqual(losses["boundary_runs"], {"code": 1, "result": 1})
+                        self.assertAlmostEqual(losses["total"], losses["pred"] + .3 * losses["rec"]
+                                               + code * losses["code"] + result * losses["result"])
+                self.assertEqual(main(["export", "--dataset", str(dataset), "--checkpoint", str(root / "model.pt"),
+                                       "--output", str(root / "states.pt")]), 0)
+                states = torch.load(root / "states.pt", weights_only=True)
+                self.assertEqual(states["architecture"], saved["architecture"])
+                self.assertEqual(states["weights"], saved["weights"])
+                self.assertEqual(states["trajectories"][0]["h"].shape, (4, 8))
+
     def test_end_to_end_training_checkpoint_export_and_comparison(self):
         from agent_state_model.training import train, export_states
         from agent_state_model.comparison import compare_states
@@ -97,6 +172,14 @@ class StateModelTests(unittest.TestCase):
             self.assertEqual(len(states["trajectories"]), 6)
             self.assertEqual(states["trajectories"][0]["h"].shape, (2, 8))
             self.assertEqual(states["aggregation"], data["aggregation"])
+            # Checkpoints written before --init-boundaries always used both inputs.
+            del saved["architecture"]["init_boundaries"]
+            torch.save(saved, root / "legacy.pt")
+            export_states(data, root / "legacy.pt", root / "legacy-states.pt")
+            legacy = torch.load(root / "legacy-states.pt", weights_only=True)
+            self.assertEqual(legacy["architecture"]["init_boundaries"], "both")
+            for old, new in zip(legacy["trajectories"], states["trajectories"]):
+                self.assertTrue(torch.equal(old["h"], new["h"]))
             with self.assertRaisesRegex(ValueError, "incompatible aggregation"):
                 export_states({**data, "aggregation": {"version": 1, "mode": "none"}},
                               root / "model.pt", root / "wrong-mode.pt")
@@ -114,7 +197,9 @@ class StateModelTests(unittest.TestCase):
         fixture.save(fixture.metadata(validation={"status": "passed", "exit_code": 0}))
         fixture.write(fixture.run / "stdout.txt", [fixture.assistant(str(i), str(i)) for i in range(4)])
         output = fixture.root / "dataset.pt"
-        args = parser().parse_args(["prepare", "--results-dir", str(fixture.root), "--output", str(output), "--max-exchanges", "2", "--embedding-dim", "16"])
+        args = parser().parse_args(["prepare", "--results-dir", str(fixture.root), "--output", str(output),
+                                    "--code-boundary-source", "changes", "--result-boundary-source", "status",
+                                    "--max-exchanges", "2", "--embedding-dim", "16"])
         with contextlib.redirect_stdout(io.StringIO()):
             summary = prepare(args)
         data = torch.load(output, weights_only=True)

@@ -46,6 +46,10 @@ def fidelity_results(stage, numbers, report):
             row["status"] = "disabled"
         elif report.get("status") in ("not_run", "planned"):
             row["status"] = report["status"]
+        elif stage == "public" and report.get("status") == "launch_error":
+            row.update(status="not_run", reason="validator launch failed")
+        elif stage == "private" and report.get("execution_started") is False:
+            row.update(status="not_run", reason=report.get("failure_stage", "preparation"))
         elif stage == "private":
             row.update(_measurement(report.get("calls"), number))
         else:
@@ -54,11 +58,21 @@ def fidelity_results(stage, numbers, report):
             values = {}
             for backend in ("cuda", "omp"):
                 data = backends.get(backend)
-                calls = data.get("calls") if isinstance(data, dict) and data.get("backend") == backend else None
-                values[backend] = _measurement(calls, number, PUBLIC_COUNTS[number - 1])
-            row.update(values["omp"], backends=values)
-            if values["cuda"]["status"] != "passed":
-                row["status"] = "failed"
+                if not isinstance(data, dict) or data.get("backend") != backend:
+                    data = {}
+                expected = PUBLIC_COUNTS[number - 1]
+                if data.get("execution_started") is False and data.get("status") == "not_run":
+                    values[backend] = dict(status="not_run", expected_cells=expected, matched_cells=None,
+                                           maximum_absolute_error=None, failure_stage=data.get("failure_stage"),
+                                           reason=data.get("reason"))
+                else:
+                    values[backend] = _measurement(data.get("calls"), number, expected)
+            row["backends"] = values
+            for field in ("expected_cells", "matched_cells", "maximum_absolute_error"):
+                row[field] = values["omp"][field]
+            statuses = {value["status"] for value in values.values()}
+            # Preserve a real numerical failure even if the other backend never ran.
+            row["status"] = next(status for status in ("failed", "not_run", "passed") if status in statuses)
     return tests
 
 

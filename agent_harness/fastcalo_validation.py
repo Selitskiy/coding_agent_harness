@@ -197,6 +197,7 @@ def check_public_calls(references, capture, backend, token, process_exit, log_ex
         report = {k: rows[0][k] for k in ("schema_version", "kind", "backend",
                                            "capture_file", "process_exit_code", "log_exit_code")}
     report["calls"] = rows
+    report["execution_started"] = True
     report["fidelity_calls"] = calls
     report["errors"] = [f"Call {r['call_index'] + 1}: {e}" for r in rows for e in r["errors"]]
     if len({r.get("capture_sha256") for r in rows}) > 1:
@@ -205,11 +206,34 @@ def check_public_calls(references, capture, backend, token, process_exit, log_ex
     return report
 
 
+def _preparation_failure(directory, mode, status):
+    """Read the validator's pre-simulation exit record, never the simulation log."""
+    for name in ("shared", mode):
+        path = directory / f"{name}-preparation.txt"
+        if not path.is_file() or path.is_symlink():
+            continue
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            lines = stream.read(4096).splitlines()
+        if len(lines) < 3 or lines[1] not in ("yes", "no"):
+            continue
+        stage, infrastructure, reason = lines[:3]
+        return {"backend": mode, "status": "not_run", "execution_started": False,
+                "failure_stage": stage, "reason": reason, "exit_code": status,
+                "infrastructure_failure": infrastructure == "yes" and stage in ("root_setup", "validation_inputs"),
+                "errors": [reason]}
+    return None
+
+
 def summarize(directory, cuda_exit, omp_exit, calls=None):
     directory = Path(directory)
     reports = {}
     for mode, status in (("cuda", cuda_exit), ("omp", omp_exit)):
         path = directory / (mode + "-comparison.json")
+        if status != 0 and not path.exists():
+            failure = _preparation_failure(directory, mode, status)
+            if failure:
+                reports[mode] = failure
+                continue
         try:
             row = json.loads(path.read_text(encoding="utf-8"))
             if row.get("backend") != mode or row.get("kind") != "fastcalo_cell_energy":

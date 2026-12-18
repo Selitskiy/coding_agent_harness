@@ -203,11 +203,12 @@ class CodeBoundaryTests(unittest.TestCase):
         meta["status"] = "validation_failed"
         self.save(meta)
         output = self.root / "dataset.pt"
-        options = ["prepare", "--results-dir", str(self.run.parent), "--output", str(output),
-                   "--code-boundary-source", "source-metrics", "--result-boundary-source", "fastcalo-cells", "--embedding-dim", "16"]
+        options = ["prepare", "--results-dir", str(self.run.parent), "--output", str(output), "--embedding-dim", "16"]
         with contextlib.redirect_stdout(io.StringIO()):
             summary = prepare(parser().parse_args(options))
         data = load_dataset(output)
+        self.assertEqual(summary["code_boundary"]["source"], "source-metrics")
+        self.assertEqual(summary["result_boundary"]["source"], "fastcalo-cells")
         self.assertEqual(len(data["code_features"]), 16)
         self.assertEqual(len(data["result_features"]), 94)
         sample = data["samples"][0]

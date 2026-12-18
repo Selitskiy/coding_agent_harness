@@ -18,14 +18,15 @@ Start with [representation choices](#choose-representations-and-dependencies),
 
 ## Quick start
 
-Run these commands from `coding_agent_harness`:
+Run these commands from `coding_agent_harness`. On the RTX A6000 host, use the
+[CUDA 12.1 setup](#pytorch-241-with-cuda-121) for the installation step.
 
 ```bash
 # Install the state-model extra in your selected Python environment.
 python3 -m pip install -e '.[state-model]'
 
-# Defaults: identity aggregation, 128-D message hashing, code-change statistics,
-# and validation-status result features. Source metrics/embeddings are opt-in.
+# Defaults include identity aggregation, 128-D message hashing,
+# source-metrics code boundaries and fastcalo-cells result boundaries.
 python3 -m agent_state_model prepare
 
 # Train with full backpropagation through each trajectory.
@@ -35,12 +36,55 @@ python3 -m agent_state_model train --epochs 20
 python3 -m agent_state_model export
 ```
 
-The extra installs PyTorch and NumPy and adds an equivalent `agent-state-model`
-command. Run the installation command again after dependency declarations change
-to update an existing environment. Omit it only when the project and both
-dependencies are already available in that environment. These dependencies are
-optional for the existing harness; the state-model module's `--help` also works
-without them.
+The `state-model` extra installs PyTorch, NumPy, Tree-sitter and its CUDA grammar.
+Repeat the install command to update an older environment. The harness and
+`python3 -m agent_state_model --help` work without these dependencies.
+
+The default result reference applies to every selected run. If your results
+directory contains several tasks, use `--run '*fastcalo*'` to select FastCalo runs.
+For other tasks or historical runs with only logged change and status data,
+use the previous settings explicitly.
+
+```bash
+python3 -m agent_state_model prepare --code-boundary-source changes --result-boundary-source status
+```
+
+### PyTorch 2.4.1 with CUDA 12.1
+
+The RTX A6000 host uses `~/pytorch-env` and `torch==2.4.1+cu121`. The general
+`torch>=2.4` requirement also allows builds that need newer NVIDIA drivers.
+Use [constraints-cu121.txt](../constraints-cu121.txt) when installing or updating
+the state-model extras on this host. The constraint applies only to pip commands
+that specify it.
+
+```bash
+source ~/pytorch-env/bin/activate
+python -m pip install -e '.[state-model]' \
+  --constraint constraints-cu121.txt \
+  --extra-index-url https://download.pytorch.org/whl/cu121
+python -m pip check
+```
+
+Add `state-model-visualization` to the extras for trajectory reports.
+After changing PyTorch, restart any running Python sessions. Verify the
+interpreter, the imported build and a calculation on the first visible GPU.
+
+```bash
+python - <<'PY'
+import sys
+import torch
+
+print(sys.executable, torch.__version__, torch.version.cuda)
+assert torch.__version__ == "2.4.1+cu121"
+assert torch.version.cuda == "12.1" and torch.cuda.is_available()
+assert torch.tensor([1., 2., 3.], device="cuda:0").sum().item() == 6.
+print(torch.cuda.get_device_name(0))
+PY
+```
+
+The CLI defaults to CPU. Use `python -m agent_state_model train --device cuda:0`
+for GPU training. The [official PyTorch installation matrix](https://pytorch.org/get-started/previous-versions/#v241)
+lists the wheel indexes for other hosts.
 
 ## Choose representations and dependencies
 
@@ -48,11 +92,11 @@ Code and result representations are selected independently during **prepare**:
 
 | Boundary | Selection | Dimensions | Preprocessing | Terminal loss |
 | --- | --- | --- | --- | --- |
-| `C0`/`Cf` | `--code-boundary-source changes` (default) | 5 | Signed log + training-split scaling | Masked MSE |
-| `C0`/`Cf` | [`source-metrics`](#code-metrics-from-preserved-source) | 16 | Signed log + training-split scaling | Masked MSE |
+| `C0`/`Cf` | [`--code-boundary-source source-metrics`](#code-metrics-from-preserved-source) (default) | 16 | Signed log + training-split scaling | Masked MSE |
+| `C0`/`Cf` | `--code-boundary-source changes` | 5 | Signed log + training-split scaling | Masked MSE |
 | `C0`/`Cf` | [`source-embedding`](#code-boundaries-from-source-text-embeddings) | Encoder dimension; hash default 256 | Identity | Squared L2 per observed run |
-| `R0`/`Rf` | `--result-boundary-source status` (default) | 6 | Signed log + training-split scaling | Masked MSE |
-| `R0`/`Rf` | [`fastcalo-cells`](#fastcalo-reference-and-generated-output-result-boundaries) | 94 | Signed log + training-split scaling | Masked MSE |
+| `R0`/`Rf` | [`--result-boundary-source fastcalo-cells`](#fastcalo-reference-and-generated-output-result-boundaries) (default) | 94 | Signed log + training-split scaling | Masked MSE |
+| `R0`/`Rf` | `--result-boundary-source status` | 6 | Signed log + training-split scaling | Masked MSE |
 
 The two source modes use hash-verified harness captures. Their default
 `--code-initial-source reference` uses the frozen original code as `C0`;
@@ -60,8 +104,7 @@ The two source modes use hash-verified harness captures. Their default
 `state_capture` is disabled when omitted from harness configuration and enabled
 in the supplied FastCalo experiment. Enabling capture does not change the
 preparation defaults shown above. Missing targets remain masked.
-The default `changes`/`status` schemas leave `C0`/`R0` unknown; select source/cell
-modes to populate initial references from the available captured evidence.
+The `changes` and `status` alternatives leave `C0` and `R0` unknown, respectively.
 
 **Message and code encoders are independent:**
 
@@ -79,20 +122,18 @@ Install extras in the interpreter used to run the corresponding command:
 | Work | Installation |
 | --- | --- |
 | Harness execution and raw capture | `python3 -m pip install -e .` — standard library only |
-| State training, message hashing, offline code embeddings | `python3 -m pip install -e '.[state-model]'` |
-| Static source metrics with the pinned C++/CUDA parser | `python3 -m pip install -e '.[state-model-code]'` |
+| Default preparation, static source metrics, offline embeddings and training | `python3 -m pip install -e '.[state-model]'` |
 | Semantic message or code embeddings | `python3 -m pip install -e '.[state-model-semantic]'` |
 | Interactive/static trajectory visualization | `python3 -m pip install -e '.[state-model-visualization]'` |
 
 Extras can be combined, for example
-`python3 -m pip install -e '.[state-model-code,state-model-semantic,state-model-visualization]'`.
-The parser extra is needed for static metrics; offline code embeddings work with
-the base state-model extra.
+`python3 -m pip install -e '.[state-model,state-model-semantic,state-model-visualization]'`.
+The existing `state-model-code` extra also installs the default dependencies.
 
-Initialization and supervision are chosen later during **train**. Defaults are
-`--cell-type gru --init-mode boundary --w-code 0.1 --w-result 0.1`; positive
-weights contribute only when targets are available. See the
-[12 initialization/supervision configurations](#independent-initial-conditioning-and-terminal-supervision).
+Initialization and supervision are chosen later during **train**. The defaults
+are `--cell-type gru --init-mode boundary --init-boundaries both --w-code 0.1 --w-result 0.1`.
+Positive weights contribute only when targets are available. See the
+[16 boundary combinations](#independent-initial-conditioning-and-terminal-supervision).
 Keep each chosen dataset paired with the checkpoint trained from its schema,
 encoder configuration, scope and reference.
 
@@ -102,9 +143,9 @@ Open **Run and Debug** and choose an `Agent state model:` configuration from
 the launch selector. Press **F5** to debug or **Ctrl+F5** to run without debugging.
 The workspace's `.vscode/launch.json` provides these independent entries:
 
-* **train**: use the prepared dataset to train a GRU with 32 hidden features,
-  20 epochs, and batch size 2. Initial-boundary mode and terminal code/result
-  losses are enabled; their effect depends on available measurements.
+* **train** uses `cuda:0` to train a GRU with 128 hidden features, 20 epochs
+  and batch size 4. Edit `--init-boundaries`, `--w-code` and `--w-result`
+  in the launch arguments to select the initial inputs and terminal losses.
 * **prepare dataset**: read saved `results/` and generate the 128-dimensional
   offline hash-embedding dataset. Its explicit `--aggregation identity` argument
   can be changed to `none` or `code-change`.
@@ -114,31 +155,31 @@ The workspace's `.vscode/launch.json` provides these independent entries:
   VS Code states export. Install the `state-model-visualization` extra first.
 * **smoke test**: run the supplied draft's synthetic architecture checks.
 
-The training entry writes to `agent_state_model/artifacts/vscode-training/`, and
-export writes `agent_state_model/artifacts/vscode-states.pt`. Preparation writes
+The CLI and VS Code training entries both write to
+`agent_state_model/artifacts/training/` by default. The VS Code export
+writes `agent_state_model/artifacts/vscode-states.pt`. Preparation writes
 the shared `agent_state_model/artifacts/dataset.pt`.
 Use preparation before training when the dataset needs to be created or refreshed;
 use export after a VS Code training run has produced its checkpoint. Visualization
 then writes `agent_state_model/artifacts/vscode-trajectories.html` with adjacent CSV/JSON files.
 Change its output extension to `.png`, `.svg`, or `.pdf` for a static figure.
 
-Edit the training entry's `args` to select `rnn`, initialization, loss weights,
-epochs, or other CLI options. All entries use the selected VS Code Python
-interpreter. Use **Python: Select Interpreter** to choose an environment where
-the `state-model` extra is installed. Useful breakpoint locations are `train()`
-in `training.py` and `AgentStateModel.forward()` in `model.py`.
+All five state-model launch entries set `python` to
+`${userHome}/pytorch-env/bin/python`. The harness entry keeps the workspace
+interpreter. On another machine, change each state-model `python` path or
+remove that field to use the selected VS Code interpreter. For CPU training,
+change the training entry's `--device` value to `cpu`. Useful breakpoints are
+`train()` in `training.py` and `AgentStateModel.forward()` in `model.py`.
 
-To use captured source and cell boundaries, add these arguments to the existing
-**prepare dataset** entry:
+The **prepare dataset** entry inherits `source-metrics` and `fastcalo-cells`.
+To switch only the code representation to source-text embeddings, append the
+following pair to its `args` array.
 
 ```json
-["--code-boundary-source", "source-embedding",
- "--result-boundary-source", "fastcalo-cells"]
+["--code-boundary-source", "source-embedding"]
 ```
 
-Use `source-metrics` instead for the static features and install its parser extra.
-The shipped launch configuration keeps the default representations until its
-arguments are changed. If preparation writes a different `--output`, update
+If preparation writes a different `--output`, update
 `--dataset` in both train and export. Keep export's `--checkpoint` aligned with
 training's output directory and visualization's `--states` aligned with export's
 output. Retrain after changing representations before exporting again.
@@ -170,7 +211,7 @@ For a short pipeline check on a bounded subset:
 
 ```bash
 python3 -m agent_state_model prepare \
-  --results-dir results --run '202612*' --limit-runs 12 \
+  --results-dir results --run '*fastcalo*' --limit-runs 12 \
   --max-exchanges 128 --embedding-dim 64 \
   --output agent_state_model/artifacts/smoke-dataset.pt
 python3 -m agent_state_model train \
@@ -542,40 +583,71 @@ fragments. The configuration choices below apply to all three aggregation modes.
 | Final boundary only | Zero | Enabled | `--init-mode zero --w-code 0.1 --w-result 0.1` |
 | Both boundaries | Encoded from `C0`, `R0`, and availability masks | Enabled | `--init-mode boundary --w-code 0.1 --w-result 0.1` |
 
-These flags belong to `python3 -m agent_state_model train`. The default is
-**both boundaries**: `--init-mode boundary --w-code 0.1 --w-result 0.1`.
-Here, "enabled" means a positive loss weight; a target must also be available
-for it to contribute to training.
+Use `python3 -m agent_state_model train` to choose which of the four boundaries
+to use from one prepared dataset. The default uses all available boundaries.
+Only observed targets with positive weights contribute to the terminal losses.
 
-You can replace `--init-mode zero` with **`--init-mode learned`** to use a
-trainable seed shared across experiments. The three initialization modes are:
+With `--init-mode boundary` (the default), `--init-boundaries` selects the inputs
+to the seed before the prompt. The two terminal weights independently select
+the targets for the final state.
 
-* **`zero`:** a fixed all-zero seed, independent of `C0` and `R0`.
-* **`learned`:** one trainable hidden-state vector, expanded across the batch.
-  It starts at zero but is optimized with the model; it does not use an
-  experiment's `C0` or `R0`.
-* **`boundary`:** a trainable encoder maps the preprocessed, masked `C0` and `R0`
-  values and their availability masks to an experiment-specific seed. Missing
-  values are replaced by zero after masking, while the masks distinguish an
-  unknown feature from an observed zero.
+| Initial selection | Seed input | Terminal selection | Terminal flags |
+| --- | --- | --- | --- |
+| `--init-boundaries both` (default) | `C0` and `R0` | Both (default) | `--w-code 0.1 --w-result 0.1` |
+| `--init-boundaries code` | `C0` only | `Cf` only | `--w-code 0.1 --w-result 0` |
+| `--init-boundaries result` | `R0` only | `Rf` only | `--w-code 0 --w-result 0.1` |
+| `--init-boundaries none` | Fixed zero seed | Neither | `--w-code 0 --w-result 0` |
 
-This initial boundary encoder conditions the recurrent model; it is not a
-separate loss that reconstructs `C0` or `R0`.
+Pair any initial selection with any terminal selection. This gives **4 × 4 = 16
+boundary combinations** for GRU and vanilla RNN. For example, train two models
+from the same `dataset.pt` and keep their checkpoints separate.
 
-Terminal supervision also supports these independent choices:
+```bash
+# Results only, R0 and Rf
+python3 -m agent_state_model train \
+  --init-boundaries result --w-code 0 --w-result 0.1 \
+  --output agent_state_model/artifacts/training-results-only
 
-* **Code only:** `--w-code 0.1 --w-result 0`
-* **Results only:** `--w-code 0 --w-result 0.1`
-* **Both:** positive weights for both, for example `--w-code 0.1 --w-result 0.1`.
-* **Neither:** `--w-code 0 --w-result 0`.
+# Code only, C0 and Cf
+python3 -m agent_state_model train \
+  --init-boundaries code --w-code 0.1 --w-result 0 \
+  --output agent_state_model/artifacts/training-code-only
 
-This gives **3 initialization modes × 4 terminal-supervision options = 12
-configurations**, subject to target availability. All work with GRU
-(`--cell-type gru`) and vanilla RNN (`--cell-type rnn`); the latter also supports
-`--rnn-nonlinearity tanh` or `relu`. The value `0.1` is the default terminal-loss
-weight, not a required value: changing it changes the strength of that objective.
-Setting a terminal weight to zero removes its contribution to optimization;
-unweighted decoder errors may still be reported as metrics.
+# Export uses the selection saved in the chosen checkpoint.
+python3 -m agent_state_model export \
+  --checkpoint agent_state_model/artifacts/training-results-only/model.pt \
+  --output agent_state_model/artifacts/states-results-only.pt
+```
+
+For a mixed experiment, `--init-boundaries code --w-code 0 --w-result 0.1`
+conditions on `C0` and supervises only `Rf`. Changing the selection requires a
+new training run. You can reuse the prepared dataset whenever it contains the
+required measurements. Check `boundary_observed_components` in `dataset.json`.
+
+The three `--init-mode` choices determine how the seed is constructed.
+
+* **`zero`** uses a fixed all-zero seed.
+* **`learned`** uses one trainable hidden-state vector shared across experiments.
+  It starts at zero and is optimized with the model.
+* **`boundary`** uses a trainable encoder for the selected initial values and
+  their availability masks. Selecting `none` bypasses the encoder and starts
+  from zero.
+
+`zero` and `learned` ignore `--init-boundaries`. Excluded inputs supply neither
+values nor availability information to the encoder. Feature dimensions and
+parameter shapes stay fixed. When fitting training statistics, each excluded
+initial vector is also omitted from the scale shared with its terminal target.
+For example, in results-only initialization the code scale uses only observed
+`Cf` values. Diagnostic copy baselines can still use saved initial measurements.
+
+`model.pt`, `metrics.json` and the exported states record `architecture.init_mode`,
+`architecture.init_boundaries` and the loss `weights`. Export accepts older
+checkpoints without the selector and uses their original `both` default and
+saved scaling statistics.
+
+The default terminal-loss weight is `0.1` for each target.
+Setting a terminal weight to zero removes its contribution to optimization.
+Unweighted decoder errors may still be reported as metrics.
 
 For example, train with a learned shared seed and result-only supervision:
 
@@ -623,26 +695,23 @@ and per-feature scaling **fitted on the training split only**. Source-text code
 embeddings use an identity transform, preserving their geometry. Features never
 observed during training are masked in validation/test as well.
 
-Most historical runs do not preserve actual initial/final source snapshots or
-initial numerical outputs. The default boundary schema therefore exposes only
-what can be supported by existing saved metadata:
+By default, `prepare` measures the saved reference and generated source trees
+for `C0` and `Cf`. It uses the FastCalo reference for `R0` and the captured
+OpenMP output for `Rf`. Missing snapshots or output leave the corresponding
+vectors masked. There is no automatic fallback to logged statistics.
 
-* Initial `C0` and `R0`: unknown, masked out.
-* Terminal code proxy: logged lines added/removed and files
-  created/modified/deleted, only with complete coverage. These are **change
-  statistics**, not an encoding of the final source code or its semantics.
-* Terminal result proxy: validator pass indicator, exit code and duration,
-  plus recorded task-status indicators. These are validation outcomes, not
-  the simulation's scientific numerical output. A successful agent process
-  alone does not imply a passing task.
+For historical runs with limited captures, you can select either alternative
+independently.
+
+* `--code-boundary-source changes` masks `C0` and uses logged lines added/removed
+  and files created/modified/deleted for `Cf` where coverage is complete.
+* `--result-boundary-source status` masks `R0` and uses the validator pass
+  indicator, exit code, duration and recorded task-status indicators for `Rf`.
 
 FastCalo validation records the selected public comparisons under
 `validation.numerical_validation`. The four per-call verdicts are in root
-`fidelity_tests`. Only public call 1 supplies the 46-cell result boundary. Historical marker-based
-passes retain their original meaning. The default `Rf` vector still uses the six
-status/duration features listed above. Select `--result-boundary-source fastcalo-cells`
-to use the reference cell energies and captured OpenMP output instead, as described
-below. `--result-boundary-source status` explicitly selects the existing default.
+`fidelity_tests`. Only public call 1 supplies the 46-cell result boundary.
+Historical marker-based passes retain their original meaning.
 
 With missing initial boundaries, `--init-mode boundary` produces a shared seed
 from missingness indicators; it cannot recover an unrecorded code state.
@@ -650,9 +719,8 @@ from missingness indicators; it cannot recover an unrecorded code state.
 
 ### Code metrics from preserved source
 
-`--code-boundary-source source-metrics` replaces the five change statistics with
-**16 code-size and structure features**, calculated identically for `C0` and `Cf`.
-The default remains `--code-boundary-source changes`. Result vectors are selected
+The default `--code-boundary-source source-metrics` computes **16 code-size and
+structure features** identically for `C0` and `Cf`. Result vectors are selected
 independently with `--result-boundary-source`.
 
 Enable the harness's [`state_capture`](../README.md#durable-source-and-prompt-captures-for-the-state-model)
@@ -716,7 +784,7 @@ and between dataset/checkpoint; incompatible export requires preparing/training
 again. A checkpoint using the five change features cannot consume this schema.
 
 ```bash
-python3 -m pip install -e '.[state-model-code]'
+python3 -m pip install -e '.[state-model]'
 
 python3 -m agent_state_model prepare --run '*fastcalo*' \
   --code-boundary-source source-metrics \
@@ -734,11 +802,9 @@ python3 -m agent_state_model export \
   --output agent_state_model/artifacts/source-cells-states.pt
 ```
 
-Use enough independent runs for the default train/validation/test split. Existing
-VS Code preparation can use these same two boundary-source arguments after the
-extra is installed in the selected interpreter. `--boundaries` cannot be combined
-with source-metrics mode. A prefix selected with `--max-exchanges` keeps `C0` but
-disables both terminal targets.
+Use enough independent runs for the default train/validation/test split. Both
+boundary-source flags above can be omitted in the CLI and VS Code. A prefix
+selected with `--max-exchanges` keeps `C0` but disables both terminal targets.
 
 `training/metrics.json` adds `code_baselines.<split>.copy_c0`: predict the terminal
 code vector by copying the initial vector. It reports masked, scaled MSE with
@@ -754,8 +820,6 @@ snapshot by a frozen text embedding. `C0` and `Cf` use the same source scope,
 encoder and pooling rules; `--code-initial-source reference|segment-start` selects
 the original reference or actual segment start as before. No source parsing or
 successful compilation is needed. Missing or invalid captures are fully masked.
-The existing `changes` mode remains the default, and `source-metrics` remains
-available as the 16-feature alternative.
 
 With no code model specified, the encoder is a **case-sensitive C++ token-hashing
 baseline**, with 256 dimensions by default. It retains punctuation and multi-token
@@ -838,9 +902,10 @@ switching between metrics and embeddings, even when dimensions happen to match.
 Embedding code boundaries use **identity preprocessing** and a **per-run squared
 L2 code loss**, summed across coordinates and averaged across observed runs. This
 avoids applying statistical-count transforms to embeddings or diluting the loss
-when embedding dimension increases. `C0` conditions the initial state only with
-`--init-mode boundary`; `Cf` enters only terminal supervision controlled by
-`--w-code`. All initialization choices and GRU/RNN cells remain available.
+when embedding dimension increases. `C0` conditions the initial state with
+`--init-mode boundary` and `--init-boundaries both` or `code`. The `--w-code`
+weight controls terminal supervision for `Cf`. All initialization choices and
+GRU/RNN cells remain available.
 
 `training/metrics.json` adds `code_prediction.<split>.model` and `.copy_c0`, with
 `squared_l2`, `cosine_similarity`, mean prediction/target norms, `runs` and
@@ -940,9 +1005,9 @@ is a separate final check, recorded in root `holdout_validation` metadata and
 reference and public OpenMP call 1. If that call is disabled, `Rf` is masked.
 The second public map and both private maps stay outside this vector.
 
-Select only runs for this FastCalo task when enabling this mode. The explicit mode
-asserts that the selected reference is the desired initial goal, including for
-historical runs without a numerical report. For example:
+Select only runs for this FastCalo task when using the default result mode.
+It assigns the selected reference as the initial goal even for historical
+runs without a numerical report.
 
 ```bash
 python3 -m agent_state_model prepare \
@@ -967,10 +1032,8 @@ prefix selected with `--max-exchanges` retains `R0` but disables `Cf` and `Rf`
 supervision, including when a complete terminal capture exists. Code and result
 representations are selected independently: `--result-boundary-source` selects
 `R0`/`Rf`, and `--code-boundary-source` selects `C0`/`Cf`. The example above uses
-the default five code-change statistics; it can also be prepared with source
-metrics or source embeddings.
-`fastcalo-cells` cannot be combined with `--boundaries`, which replaces the entire boundary
-schema. `--result-reference` is accepted only with `fastcalo-cells`.
+the default 16 source metrics. You can also select change statistics or source
+embeddings. `--result-reference` is accepted only with `fastcalo-cells`.
 
 The preparation summary records the mode, ordered IDs, reference hash, feature
 schema and terminal availability counts/reasons. Each sample records its endpoint,
@@ -1019,8 +1082,9 @@ file with a consistent feature schema and records keyed by run folder:
 python3 -m agent_state_model prepare --boundaries measured-boundaries.json
 ```
 
-The supplied schema replaces the default proxies. Omitted run records,
-vectors, or `null` components remain unknown. No present-day workspace files
+The supplied schema replaces both defaults. Explicit `source-metrics`,
+`source-embedding` or `fastcalo-cells` selections conflict with `--boundaries`.
+Omitted run records, vectors, or `null` components remain unknown. No present-day workspace files
 are substituted for historical code states.
 
 ## Training and ablations
@@ -1252,7 +1316,12 @@ For the VS Code export, pass
 **Agent state model: visualize trajectories** launch entry.
 
 For figures viewable directly in VS Code or suitable for export, select a static
-output extension. PNG, SVG and PDF use Matplotlib's headless renderer:
+output extension. PNG, SVG and PDF use Matplotlib's headless renderer.
+Both PCA plots draw the start circles and end diamonds above the paths with
+a thin black outline and a white outer edge. A colored ring identifies a
+single run's start. Runs starting at the same projected point share one white
+circle. Each end diamond uses the run color. When two runs end at the same
+point, the diamond shows both colors.
 
 ```bash
 python3 -m agent_state_model visualize \

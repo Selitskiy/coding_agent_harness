@@ -12,7 +12,7 @@ from unittest.mock import patch
 from argparse import Namespace
 
 from agent_harness import holdout, holdout_prepare
-from agent_harness.cli import render_result
+from agent_harness.cli import _report_result, render_result
 from agent_harness.experiment_environment import _write_json
 from agent_harness.holdout_numerical import compare_all, read_all
 from agent_harness.runner import execute
@@ -158,6 +158,45 @@ class NumericalTests(unittest.TestCase):
                 holdout.data_files(root)
 
 
+class SourceFreezeTests(unittest.TestCase):
+    def test_generated_build_directories_are_excluded_from_copy_and_integrity_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            frozen = Path(tmp) / "frozen"
+            (root / "src").mkdir(parents=True)
+            (root / "src/setup.sh").write_text("source")
+            (root / "build-script.sh").write_text("keep regular files")
+            (root / "builder").mkdir()
+            (root / "builder/tool.cpp").write_text("source")
+            for name in ("build", "_build", "build_cuda", "build_omp", "build-cpu", "build-cuda",
+                         "build-omp", "src/build-debug"):
+                output = root / name / "platform"
+                output.mkdir(parents=True)
+                (output / "setup.sh").symlink_to(root / "src/setup.sh")
+                (output / "object.o").write_bytes(b"generated")
+            rows = holdout.source_files(root, frozen)
+            self.assertEqual([r["path"] for r in rows], ["build-script.sh", "builder/tool.cpp", "src/setup.sh"])
+            self.assertEqual({p.relative_to(frozen).as_posix() for p in frozen.rglob("*") if p.is_file()},
+                             {r["path"] for r in rows})
+            (root / "build-cpu/platform/object.o").write_bytes(b"rebuilt")
+            self.assertEqual(rows, holdout.source_files(root))
+            self.assertEqual(rows, holdout.source_files(frozen))
+            (root / "src/setup.sh").write_text("changed source")
+            self.assertNotEqual(rows, holdout.source_files(root))
+
+    def test_nonregular_source_entries_are_rejected_with_relative_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            (root / "src").mkdir(parents=True)
+            (root / "src/alias").symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "symlinks.*src/alias"):
+                holdout.source_files(root)
+            (root / "src/alias").unlink()
+            os.mkfifo(root / "src/pipe")
+            with self.assertRaisesRegex(ValueError, "src/pipe.*non-regular"):
+                holdout.source_files(root)
+
+
 class PrivateWorkflowTests(unittest.TestCase):
     def setUp(self):
         temporary=tempfile.TemporaryDirectory(prefix="private-holdout-")
@@ -235,12 +274,16 @@ else:
         return execute(self.config,self.exp,self.root)
 
     def test_private_run_uses_frozen_readonly_source_artifact_and_hidden_expected_output(self):
+        (self.workspace / "build-cpu").mkdir()
+        (self.workspace / "build-cpu/setup.sh").symlink_to("../source.cpp")
         self.config['defaults']['env']={'BRAIN_API_KEY':'synthetic-provider-secret'}
         result=self.run_experiment()
         self.assertEqual(result['status'],'completed',result.get('launch_error') or result.get('holdout_validation'))
         self.assertEqual(result['task_status'],'passed')
         private=result['holdout_validation']
         self.assertEqual(private['status'],'passed',private)
+        self.assertTrue(private["execution_started"])
+        self.assertNotIn("failure_stage", private)
         self.assertEqual(private['matched_cells'],3)
         self.assertEqual(len(private['binary_sha256']),64)
         self.assertEqual((self.workspace/'source.cpp').read_text(),'// synthetic submission\n')
@@ -252,6 +295,59 @@ else:
         self.assertIn('Private call 2: PASSED',text)
         self.assertIn('Public call 1: DISABLED',text)
         self.assertNotIn('99173',text)
+
+    def test_rejected_source_names_path_and_marks_calls_not_run_in_both_reports(self):
+        (self.workspace / "src").mkdir()
+        (self.workspace / "src/setup.sh").symlink_to("../source.cpp")
+        result = self.run_experiment()
+        self.assertEqual(result["status"], "holdout_validation_failed")
+        self.assertEqual(result["task_status"], "failed")
+        run_dir = Path(result["run_dir"])
+        report = json.loads((run_dir / "validation/holdout/metadata.json").read_text())
+        self.assertEqual(report, json.loads((run_dir / "metadata.json").read_text())["holdout_validation"])
+        self.assertEqual(report["failure_stage"], "source_freeze")
+        self.assertFalse(report["execution_started"])
+        self.assertIn("src/setup.sh", report["errors"][0])
+        self.assertIn("symlink", report["reason"])
+        self.assertIsNone(report["exit_code"])
+        self.assertFalse((run_dir / "validation/holdout/build-stdout.txt").exists())
+        for key, row in report["fidelity_tests"].items():
+            self.assertEqual(row, result["fidelity_tests"][key])
+            self.assertEqual(row["status"], "not_run")
+            self.assertIsNone(row["maximum_absolute_error"])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            _report_result("fixture", result)
+        text = (run_dir / "terminal_summary.txt").read_text()
+        self.assertEqual(output.getvalue(), text)
+        for field in ("Private benchmark: FAILED", "source freeze", "src/setup.sh", "Private call 1: NOT RUN",
+                      "Private call 2: NOT RUN", "Task status: FAILURE"):
+            self.assertIn(field, text)
+        self.assertNotIn("?/? cells", text)
+        self.assertNotIn("99173", text)
+
+    def test_build_failure_keeps_disabled_calls_distinct_from_not_run(self):
+        self.exp["holdout_validation"]["fidelity_calls"] = [2]
+        self.worker.write_text("raise SystemExit(1)")
+        self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
+        self.publish()
+        result = self.run_experiment()
+        private = result["holdout_validation"]
+        self.assertEqual(private["failure_stage"], "build")
+        self.assertFalse(private["execution_started"])
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["fidelity_tests"]["private_call_1"]["status"], "disabled")
+        self.assertEqual(result["fidelity_tests"]["private_call_2"]["status"], "not_run")
+
+    def test_missing_capture_after_launch_is_a_failed_measurement(self):
+        self.worker.write_text(self.worker.read_text().replace("pathlib.Path(c['capture'])", "(home/'unused.jsonl')"))
+        self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
+        self.publish()
+        result = self.run_experiment()
+        private = result["holdout_validation"]
+        self.assertEqual(private["failure_stage"], "capture")
+        self.assertTrue(private["execution_started"])
+        self.assertEqual(result["task_status"], "failed")
+        self.assertIn("Private call 1: FAILED — no valid measurement", render_result("fixture", result))
 
     def test_private_only_selection_ignores_disabled_mismatch_and_records_both_slots(self):
         self.exp["validation"] = {"command":["fastcalo.sh"], "fidelity_calls":[]}
@@ -291,6 +387,10 @@ else:
         self.assertEqual(result['task_status'],'failed')
         self.assertEqual(len(result['attempts']),2)
         self.assertEqual(result['holdout_validation']['status'],'failed')
+        self.assertEqual(result["holdout_validation"]["failure_stage"], "comparison")
+        self.assertTrue(result["holdout_validation"]["execution_started"])
+        self.assertEqual(result["fidelity_tests"]["private_call_1"]["status"], "failed")
+        self.assertEqual(result["fidelity_tests"]["private_call_2"]["status"], "passed")
         for prompt in Path(result['run_dir']).rglob('continuation_prompt.txt'):
             self.assertNotIn('99173',prompt.read_text())
         self.assertEqual((Path(result['experiment_environment']['managed_home'])/'attempts').read_text(),'2')

@@ -159,8 +159,21 @@ def prepare(args) -> dict:
     return summary
 
 
+class _StateModelParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        if parsed.command == "prepare":
+            # A custom file supplies both vectors. Keep explicitly requested
+            # providers intact so prepare() can reject conflicting combinations.
+            if parsed.code_boundary_source is None:
+                parsed.code_boundary_source = "changes" if parsed.boundaries else "source-metrics"
+            if parsed.result_boundary_source is None:
+                parsed.result_boundary_source = "status" if parsed.boundaries else "fastcalo-cells"
+        return parsed
+
+
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Train a shared agent-state estimator from saved harness results")
+    p = _StateModelParser(description="Train a shared agent-state estimator from saved harness results")
     commands = p.add_subparsers(dest="command", required=True)
     prep = commands.add_parser("prepare", help="Read saved results, export fresh text fragments, and cache frozen message embeddings")
     prep.add_argument("--results-dir", type=Path, default=ROOT / "results")
@@ -176,8 +189,8 @@ def parser() -> argparse.ArgumentParser:
     prep.add_argument("--limit-runs", type=_positive)
     prep.add_argument("--max-exchanges", type=_positive, help="Explicit prefix limit; disables terminal targets for truncated runs")
     prep.add_argument("--boundaries", type=Path, help="Optional JSON with named numerical C0/R0/Cf/Rf vectors")
-    prep.add_argument("--code-boundary-source", choices=("changes", "source-metrics", "source-embedding"), default="changes",
-                      help="Code vectors: change statistics (default), source metrics, or frozen source-text embeddings")
+    prep.add_argument("--code-boundary-source", choices=("changes", "source-metrics", "source-embedding"),
+                      help="Code vectors: source-metrics (default), change statistics, or frozen source-text embeddings")
     prep.add_argument("--code-initial-source", choices=("reference", "segment-start"), default="reference",
                       help="Source C0: original reference (default), or actual code at this segment's start")
     prep.add_argument("--code-embedding-model", help="source-embedding: frozen local Sentence Transformer path/ID; omit for case-sensitive code hashing")
@@ -185,8 +198,8 @@ def parser() -> argparse.ArgumentParser:
     prep.add_argument("--code-embedding-dim", type=_positive, default=256, help="Code-hash dimension; semantic models use their native dimension")
     prep.add_argument("--code-chunk-tokens", type=_positive, default=512, help="Maximum code-encoder input tokens including filename prefix and special tokens")
     prep.add_argument("--code-embedding-batch-size", type=_positive, default=32)
-    prep.add_argument("--result-boundary-source", choices=("status", "fastcalo-cells"), default="status",
-                      help="Result vectors: saved status proxies (default), or reference R0 and captured OpenMP cell-map Rf")
+    prep.add_argument("--result-boundary-source", choices=("status", "fastcalo-cells"),
+                      help="Result vectors: fastcalo-cells (default, reference R0 and captured public OpenMP call 1 Rf) or saved status proxies")
     prep.add_argument("--result-reference", type=Path,
                       help="fastcalo-cells reference JSON; default: configs/validation/fastcalo_reference_seed42.json")
     prep.add_argument("--embedding-dim", type=_positive, default=128, help="Offline hash-baseline dimension")
@@ -210,6 +223,9 @@ def parser() -> argparse.ArgumentParser:
     fit.add_argument("--test-fraction", type=float, default=.2)
     fit.add_argument("--split-by", choices=("run", "task"), default="run")
     fit.add_argument("--init-mode", choices=("zero", "learned", "boundary"), default="boundary")
+    fit.add_argument("--init-boundaries", choices=("both", "code", "result", "none"), default="both",
+                     help="Initial inputs for --init-mode boundary: both (default), C0 only, R0 only, or a zero seed. "
+                          "Terminal losses are controlled separately by --w-code and --w-result.")
     fit.add_argument("--cell-type", choices=("gru", "rnn"), default="gru")
     fit.add_argument("--rnn-nonlinearity", choices=("tanh", "relu"), default="tanh")
     fit.add_argument("--feedback-mode", choices=("none", "prediction", "innovation", "reconstruction", "combined", "dual_residual"), default="none")

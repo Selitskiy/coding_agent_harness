@@ -61,19 +61,21 @@ from subsequent analysis:
 
 **The harness captures source files; `prepare` computes their boundary
 representations.** Enabling `state_capture` saves evidence for future preparation.
-It does not select a model representation. For example, prepare saved FastCalo
-runs with offline source-text embeddings and numerical cell-result boundaries:
+By default, `prepare` computes 16 static code features from saved source trees
+(`source-metrics`) and 94 result features from the 46-cell reference and public
+OpenMP call 1 (`fastcalo-cells`). The following commands prepare saved FastCalo
+runs with these defaults. On the RTX A6000 host, follow the
+[PyTorch 2.4.1 with CUDA 12.1 setup](agent_state_model/README.md#pytorch-241-with-cuda-121)
+for the installation step.
 
 ```bash
 python3 -m pip install -e '.[state-model]'
-python3 -m agent_state_model prepare --run '*fastcalo*' \
-  --code-boundary-source source-embedding \
-  --result-boundary-source fastcalo-cells \
-  --output agent_state_model/artifacts/code-embedding-dataset.pt
+python3 -m agent_state_model prepare --run '*fastcalo*'
 ```
 
-The alternative `--code-boundary-source source-metrics` computes 16 static code
-features and needs the `state-model-code` extra. See the state-model guide for
+To use source-text embeddings with the same result boundaries, add
+`--code-boundary-source source-embedding` to the preparation command.
+See the state-model guide for
 [representation/dependency choices](agent_state_model/README.md#choose-representations-and-dependencies),
 [complete training/export examples](agent_state_model/README.md#code-boundaries-from-source-text-embeddings),
 and [reading boundary data](agent_state_model/README.md#read-code-boundary-data).
@@ -454,6 +456,7 @@ selects both calls for each event. Configure these two blocks on the experiment.
 {
   "validation": {
     "command": ["/bin/bash", "./validation/fastcalo.sh"],
+    "env": {"FASTCALO_ROOT": "/home/atif/packages/root-6.30.04-gcc11.4"},
     "fidelity_calls": [1, 2],
     "timeout_seconds": 1800
   },
@@ -497,6 +500,44 @@ pass. Public failures may trigger retries. The private stage runs only after
 the last attempt and confirmed process shutdown, including when the final
 public numerical comparison fails. Private results never enter retry feedback.
 The final decision uses the final submission, with no reuse of earlier passes.
+
+#### ROOT setup and public validation retries
+
+Set `validation.env.FASTCALO_ROOT` to the trusted ROOT installation directory
+that contains `bin/thisroot.sh`. The bundled experiment exposes its parent
+`/home/atif/packages` read-only in strict mode. When moving the experiment,
+update both paths. The validator checks each backend's CMake cache independently.
+
+1. Try the absolute installation prefix in `ROOTSYS`.
+2. Derive the prefix from `ROOT_DIR` ending in `/cmake`, `/lib/cmake/ROOT`
+   or `/lib64/cmake/ROOT`.
+3. Fall back to `FASTCALO_ROOT`. When configured, this setting also pins the
+   setup script. Cache entries pointing to another installation are ignored.
+
+An empty cache value is skipped. The validator logs the selected path in
+`validation/stdout.txt` and passes the resolved prefix back to CMake.
+This allows a fresh configuration to repair an empty `ROOTSYS` cache entry.
+
+For CUDA the validator requests `CMAKE_CUDA_RUNTIME_LIBRARY=Shared` and
+`CUDA_USE_STATIC_CUDA_RUNTIME=OFF`. The shared runtime lets the observer see
+the device-to-host cell count copy. An unobservable copy after simulation
+starts still fails the check, even when the executable exits zero.
+
+If preparation stops before simulation, the backend reports `NOT RUN`.
+The public call reports `NOT RUN` unless another backend failed a measurement,
+in which case the call reports `FAILED`. Either outcome blocks task success.
+The terminal and `validation.error` include the setup diagnostic. The detailed
+`validation.numerical_validation.backends` entries record `execution_started`,
+`failure_stage`, `reason` and `infrastructure_failure` for preparation errors.
+
+The harness stops agent continuations when all remaining public checks are
+blocked by a confirmed infrastructure issue, such as inaccessible input data
+or an unavailable pinned ROOT installation. It sets
+`validation.infrastructure_failure` to `true`. Missing agent build caches,
+configuration or compilation errors, and numerical failures remain eligible
+for retries, including when the other backend has an infrastructure error.
+The private checks still run after the final attempt under the usual cleanup
+and isolation rules.
 
 The FastCalo validator expects the agent to configure `FCS-GPU-Cuda/build_cuda` and `FCS-GPU-Cuda/build_omp`. It uses each build's CMake cache and setup script, enforces the backend selection, rebuilds `runTFCSSimulation`, and runs one event with seed 42, PDG ID 11, energy 65536 MeV and `etaMin=0.2`. OpenMP runs with `OMP_TARGET_OFFLOAD=MANDATORY`. Each backend must exit zero and supply a matching cell map for every selected public call. `Test Complete` and `All Tests Complete` are informational text and cannot establish numerical success. Missing caches, tools, input data, setup scripts, or numerical output fail validation. Its environment overrides include `FASTCALO_PROJECT_DIR`, `FCS_DATAPATH` (default `$HOME/FastCaloSimInputs`), `FASTCALO_BUILD_JOBS` (default `4`), and `FASTCALO_RUN_TIMEOUT_SECONDS` (default `300`).
 
@@ -573,6 +614,7 @@ or configured value. Each invocation creates a fresh `fastcalo.<random>/` folder
 | `cuda.log`, `omp.log` | Fresh simulation output |
 | `cuda-cells.jsonl`, `omp-cells.jsonl` | Raw captured cells and lifecycle records, when available |
 | `cuda-comparison.json`, `omp-comparison.json` | Numerical verdicts, counts, missing/unexpected IDs, energy differences, maximum error and hashes |
+| `shared-preparation.txt`, `cuda-preparation.txt`, `omp-preparation.txt` | Stage, infrastructure flag and reason when setup stops before simulation |
 
 The aggregate `validation/fastcalo-result.json` records both backend verdicts,
 each selected comparison in `backends.<backend>.calls`, and the artifact directory. It is attached to validation metadata as `numerical_validation`
@@ -712,6 +754,26 @@ python3 -m agent_harness.holdout evaluate \
 ```
 
 The evaluator checks both calls by default. Add `--fidelity-calls 1` or `--fidelity-calls 2` to select one. This command always uses strict isolation and a fresh build. It saves controller-only diagnostics under `<private-suite>/evaluations/<evaluation-id>/`, prints a compact verdict without selectors, and exits nonzero for a failed check. It preserves the existing workspace and does not clean previous managed environments.
+
+The private source snapshot skips generated directories named `build`, `_build`,
+`build_*` or `build-*`, including `build-cpu`, `build-cuda` and `build-omp`.
+The same exclusions apply when the controller rechecks the source hashes.
+Regular files such as `build-script.sh` remain part of the submission.
+Symlinks and special files in the included source tree still stop preparation.
+The source error names the offending project-relative path.
+
+The final terminal summary and the private report distinguish a failure before
+execution from a failed comparison. If the source snapshot or build fails, the
+benchmark fails, enabled private calls show **NOT RUN**, and disabled calls
+remain **DISABLED**. The overall task cannot succeed. After the execution
+worker starts, missing or invalid output fails the affected checks. Measured
+comparisons retain their individual cell counts and errors.
+
+In `validation/holdout/metadata.json` and the root `holdout_validation` object,
+`execution_started` records whether the execution worker launched.
+On failure, `failure_stage` identifies `preparation`, `source_freeze`, `build`,
+`execution`, `capture`, `integrity` or `comparison`. Source snapshot failures
+also include a `reason` in the terminal summary and standalone evaluation output.
 
 The controller verifies the ready manifest, observer/worker versions, data/toolchain hashes, and GPU identity before resetting the workspace or launching an agent. Dataset aliases are recorded and accepted only when their targets remain within the input root. A missing or stale reference stops preparation. The coding loop and public validation proceed normally. After the final eligible attempt and confirmed process shutdown, the controller freezes the submitted project and performs a fresh build in a separate namespace. The build receives no private event, seed, capture nonce, or expected outputs. The following execution gets a new private home, readonly source/binary/library mounts, and the private invocation inputs. The build and execution share no writable home state.
 
@@ -863,8 +925,8 @@ validation artifacts. Existing numerical acceptance rules still determine the
 task verdict.
 
 The harness uses only the standard library for capture. Source representations
-are computed later in `agent_state_model prepare`; install its `state-model-code`
-extra to calculate source metrics. The alternative
+are computed later in `agent_state_model prepare`. The `state-model` extra
+includes the parsers for source metrics. The alternative
 [`--code-boundary-source source-embedding`](agent_state_model/README.md#code-boundaries-from-source-text-embeddings)
 encodes saved source text with case-sensitive code hashing or an explicitly chosen
 frozen semantic model. Model training uses the separate `train` command.

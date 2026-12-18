@@ -146,6 +146,7 @@ class PrepareFragmentTests(unittest.TestCase):
     def prepare(self, *options):
         from agent_state_model.cli import parser, prepare
         args = parser().parse_args(["prepare", "--results-dir", str(self.results),
+                                   "--code-boundary-source", "changes", "--result-boundary-source", "status",
                                    "--output", str(self.output), "--max-exchanges", "2", "--embedding-dim", "16", *options])
         with contextlib.redirect_stdout(io.StringIO()):
             return prepare(args)

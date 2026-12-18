@@ -18,11 +18,13 @@ def mlp(n_in, n_out, width):
 class AgentStateModel(nn.Module):
     def __init__(self, message_dim, code_dim, result_dim, hidden_dim=128,
                  init_mode='boundary', explicit_prior=False, *,
-                 cell_type='gru', rnn_nonlinearity='tanh',
+                 init_boundaries='both', cell_type='gru', rnn_nonlinearity='tanh',
                  feedback_mode='none', detach_feedback=False, boundary_masks=False):
         super().__init__()
         if init_mode not in ('zero', 'learned', 'boundary'):
             raise ValueError('Invalid init_mode')
+        if init_boundaries not in ('both', 'code', 'result', 'none'):
+            raise ValueError('Invalid init_boundaries')
         if cell_type not in ('gru', 'rnn'):
             raise ValueError('cell_type must be gru or rnn')
         if rnn_nonlinearity not in ('tanh', 'relu'):
@@ -36,6 +38,7 @@ class AgentStateModel(nn.Module):
         self.feedback_dim = message_dim * feedback_channels[feedback_mode]
         self.detach_feedback = detach_feedback
         self.init_mode = init_mode
+        self.init_boundaries = init_boundaries if init_mode == 'boundary' else 'none'
         self.hidden_dim = hidden_dim
         self.explicit_prior = explicit_prior
         self.boundary_masks = boundary_masks
@@ -90,14 +93,19 @@ class AgentStateModel(nn.Module):
         valid = torch.arange(L, device=x.device)[None, :] < lengths[:, None]
         # Ignore arbitrary padded values, including NaNs, in both passes.
         x = torch.where(valid[..., None], x, 0.)
-        c0_mask = torch.isfinite(c0) if c0_mask is None else c0_mask.bool() & torch.isfinite(c0)
-        r0_mask = torch.isfinite(r0) if r0_mask is None else r0_mask.bool() & torch.isfinite(r0)
-        c0, r0 = torch.where(c0_mask, c0, 0.), torch.where(r0_mask, r0, 0.)
-        if self.init_mode == 'zero':
-            seed = x.new_zeros(B, self.hidden_dim)
-        elif self.init_mode == 'learned':
+        if self.init_mode == 'learned':
             seed = self.initial_shared[None, :].expand(B, -1)
+        elif self.init_boundaries == 'none':
+            seed = x.new_zeros(B, self.hidden_dim)
         else:
+            c0_mask = torch.isfinite(c0) if c0_mask is None else c0_mask.bool() & torch.isfinite(c0)
+            r0_mask = torch.isfinite(r0) if r0_mask is None else r0_mask.bool() & torch.isfinite(r0)
+            # Keep the encoder width fixed while hiding both values and availability.
+            if self.init_boundaries == 'code':
+                r0_mask = torch.zeros_like(r0_mask)
+            elif self.init_boundaries == 'result':
+                c0_mask = torch.zeros_like(c0_mask)
+            c0, r0 = torch.where(c0_mask, c0, 0.), torch.where(r0_mask, r0, 0.)
             initial_input = (c0, r0, c0_mask.to(x.dtype), r0_mask.to(x.dtype)) if self.boundary_masks else (c0, r0)
             seed = torch.tanh(self.initial(torch.cat(initial_input, dim=-1)))
         # Factorized initial boundary encoder; consume prompt once in all variants.

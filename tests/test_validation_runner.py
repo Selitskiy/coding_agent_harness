@@ -111,6 +111,22 @@ print('Test Complete')
         self.assertEqual(result["metrics"]["files_created"], 1)
         self.assertGreaterEqual(result["duration_seconds"], sum(a["validation"]["duration_seconds"] for a in result["attempts"]))
 
+    def test_missing_harness_inputs_stop_fastcalo_without_agent_continuations(self):
+        self.experiment["max_continue_loops"] = 3
+        script = Path(__file__).resolve().parents[1] / "configs/validation/fastcalo.sh"
+        self.experiment["validation"] = {"command": ["/bin/bash", str(script)],
+                                         "env": {"FCS_DATAPATH": str(self.root / "absent")}}
+        result = self.run_task()
+        self.assertEqual(result["status"], "validation_failed")
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["continue_loops"], 0)
+        self.assertEqual(len(result["attempts"]), 1)
+        saved = json.loads((Path(result["run_dir"]) / "metadata.json").read_text())
+        self.assertTrue(saved["validation"]["infrastructure_failure"])
+        self.assertIn("FCS_DATAPATH directory is unavailable", saved["validation"]["error"])
+        self.assertEqual(saved["fidelity_tests"]["public_call_1"]["status"], "not_run")
+        self.assertFalse((Path(result["run_dir"]) / "continue-1").exists())
+
     def test_exhausted_validation_retries_never_pass(self):
         self.experiment["max_continue_loops"] = 1
         self.validator.write_text("raise SystemExit(1)")

@@ -76,11 +76,15 @@ def _log_transform(value):
     return value.sign() * torch.log1p(value.abs())
 
 
-def fit_scaler(samples: list[dict], *, code_transform="signed_log_standardize") -> dict:
+def fit_scaler(samples: list[dict], *, code_transform="signed_log_standardize", init_boundaries="both") -> dict:
     if code_transform not in {"signed_log_standardize", "identity"}:
         raise ValueError("Invalid code boundary transform")
     result = {}
     for modality, keys in (("code", ("c0", "cf")), ("result", ("r0", "rf"))):
+        # Initial and final values share a scale. An excluded initial input
+        # must not change the normalization of its corresponding target.
+        if init_boundaries not in ("both", modality):
+            keys = keys[1:]
         values = torch.stack([s[key] for s in samples for key in keys])
         mask = torch.stack([s[key + "_mask"] for s in samples for key in keys]) & torch.isfinite(values)
         count = mask.sum(0)
@@ -258,7 +262,7 @@ def result_prediction_metrics(model, samples, indices, scaler, batch_size, devic
 
 def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
           learning_rate=1e-3, seed=7, device="cpu", validation_fraction=.2,
-          test_fraction=.2, split_by="run", init_mode="boundary", cell_type="gru",
+          test_fraction=.2, split_by="run", init_mode="boundary", init_boundaries="both", cell_type="gru",
           rnn_nonlinearity="tanh", feedback_mode="none", detach_feedback=False,
           explicit_prior=False, message_loss="mse", weights=None, threads=1,
           dataset_sha256="") -> dict:
@@ -274,8 +278,6 @@ def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
     samples = data["samples"]
     split = split_samples(samples, seed=seed, validation_fraction=validation_fraction,
                           test_fraction=test_fraction, split_by=split_by)
-    scaler = fit_scaler([samples[i] for i in split["train"]], code_transform=
-                        "identity" if code_boundary_config(data)["source"] == "source-embedding" else "signed_log_standardize")
     available = {"code": any(samples[i]["cf_mask"].any() for i in split["train"]),
                  "result": any(samples[i]["rf_mask"].any() for i in split["train"])}
     if not (weights["w_pred"] or weights["w_rec"] or weights["w_consistency"]
@@ -283,9 +285,13 @@ def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
         raise ValueError("No observed training targets for the selected objective")
     architecture = dict(message_dim=data["embedding"]["dimension"], code_dim=len(data["code_features"]),
                         result_dim=len(data["result_features"]), hidden_dim=hidden_dim, init_mode=init_mode,
-                        cell_type=cell_type, rnn_nonlinearity=rnn_nonlinearity, feedback_mode=feedback_mode,
+                        init_boundaries=init_boundaries, cell_type=cell_type,
+                        rnn_nonlinearity=rnn_nonlinearity, feedback_mode=feedback_mode,
                         detach_feedback=detach_feedback, explicit_prior=explicit_prior, boundary_masks=True)
     model = AgentStateModel(**architecture).to(device)
+    scaler = fit_scaler([samples[i] for i in split["train"]], init_boundaries=model.init_boundaries,
+                        code_transform="identity" if code_boundary_config(data)["source"] == "source-embedding"
+                        else "signed_log_standardize")
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     output.mkdir(parents=True, exist_ok=True)
     split_ids = {key: [samples[i]["run_id"] for i in indices] for key, indices in split.items()}
@@ -326,6 +332,8 @@ def train(data: dict, output: Path, *, epochs=20, batch_size=4, hidden_dim=128,
     model.load_state_dict(saved["model_state"])
     metrics = {key: evaluate(model, samples, indices, scaler, batch_size, device, weights, message_loss)
                for key, indices in split.items()}
+    metrics["architecture"] = architecture
+    metrics["weights"] = weights
     metrics["message_baselines"] = {key: message_baselines(samples, split["train"], split[key], message_loss)
                                      for key in ("validation", "test")}
     metrics["result_boundary"] = result_boundary_config(data)
@@ -378,6 +386,8 @@ def export_states(data: dict, checkpoint: Path, output: Path, *, device="cpu", t
                              "prediction_error": (out["pred"][0] - b["x"][0, 1:]).square().mean(-1).cpu(),
                              "provenance": sample["provenance"], "metadata": sample["metadata"]})
     result = {"schema_version": 1, "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+              "architecture": {"init_boundaries": "both", **saved["architecture"]},
+              "weights": saved.get("weights"),
               "aggregation": data.get("aggregation"),
               "result_boundary": result_boundary_config(data),
               "code_boundary": code_boundary_config(data),

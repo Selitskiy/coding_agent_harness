@@ -866,7 +866,8 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             if interrupted or result["status"] != "completed":
                 break
             if validation is not None:
-                if result["validation"]["status"] == "passed":
+                if (result["validation"]["status"] == "passed"
+                        or result["validation"].get("infrastructure_failure") is True):
                     break
             elif marker is None or found:
                 break

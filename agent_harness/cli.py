@@ -116,6 +116,8 @@ def _validation_result(result: dict) -> dict | None:
 
 def _task_outcome(result: dict) -> tuple[str, str]:
     """Require independent evidence before reporting a task as successful."""
+    if (result.get("validation") or {}).get("infrastructure_failure") is True:
+        return "failed", "public validation blocked by infrastructure"
     if not fidelity_passed(result):
         return "failed", "required fidelity tests failed or missing"
     private = result.get("holdout_validation")
@@ -160,6 +162,12 @@ def _print_fidelity(result, *, file=None):
         counts = f"{matched if matched is not None else '?'}/{expected or '?'} cells"
         return f"{counts}, max absolute error={value}"
 
+    def backend_label(name, backend):
+        if backend["status"] == "not_run":
+            stage = (backend.get("failure_stage") or "preparation").replace("_", " ")
+            return f"{name} NOT RUN ({stage})"
+        return f"{name} {backend['status'].upper()} ({measurement(backend)})"
+
     tests = result.get("fidelity_tests") or {}
     for stage, numbers in result["fidelity_calls"].items():
         for number in (1, 2):
@@ -167,11 +175,15 @@ def _print_fidelity(result, *, file=None):
             status = row.get("status", "not_run" if number in numbers else "disabled")
             label = status.replace("_", " ").upper()
             detail = ""
-            if status in ("passed", "failed"):
-                if stage == "public":
-                    pairs = row.get("backends", {})
-                    detail = " | ".join(f"{name} {pairs[key]['status'].upper()} ({measurement(pairs[key])})"
-                                        for key, name in (("cuda", "CUDA"), ("omp", "OpenMP")) if key in pairs)
+            if stage == "private" and status == "not_run" and row.get("reason"):
+                detail = f"benchmark stopped during {row['reason'].replace('_', ' ')}"
+            if stage == "public" and row.get("backends"):
+                pairs = row["backends"]
+                detail = " | ".join(backend_label(name, pairs[key])
+                                    for key, name in (("cuda", "CUDA"), ("omp", "OpenMP")) if key in pairs)
+            elif stage == "private" and status in ("passed", "failed"):
+                if row.get("expected_cells") is None and row.get("matched_cells") is None:
+                    detail = "no valid measurement"
                 else:
                     detail = measurement(row)
             suffix = f" — {detail}" if detail else ""
@@ -199,6 +211,10 @@ def _print_task_status(result: dict, *, file=None) -> None:
         exit_code = validation.get("exit_code")
         detail = f" (exit={exit_code})" if exit_code is not None else ""
         print(f"  Validation: {label}{detail}", file=file)
+        if validation.get("error"):
+            print(f"  Validation error: {validation['error']}", file=file)
+        if validation.get("infrastructure_failure"):
+            print("  Agent retries stopped because validation requires an infrastructure fix.", file=file)
         trigger = validation.get("trigger")
         if trigger:
             print(f"  Validation trigger: {trigger}", file=file)
@@ -223,6 +239,10 @@ def _print_task_status(result: dict, *, file=None) -> None:
     if private is not None:
         print(f"  Private benchmark: {private.get('status', 'not_run').upper()} "
               f"(suite={private.get('suite_id')}, cases=1, events=1)", file=file)
+        if private.get("failure_stage"):
+            phase = private["failure_stage"].replace("_", " ")
+            reason = f" — {private['reason']}" if private.get("reason") else ""
+            print(f"  Private benchmark failure stage: {phase}{reason}", file=file)
         error = private.get("maximum_absolute_error")
         detail = "unavailable" if error is None else f"{error:.10g} (tolerance: {private['absolute_tolerance']:.10g})"
         if private.get("coverage") == "partial":

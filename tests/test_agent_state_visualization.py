@@ -175,6 +175,27 @@ class VisualizationTests(unittest.TestCase):
             self.assertEqual(len(list(csv.DictReader(stream))), 20)
 
     @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "optional Matplotlib not installed")
+    def test_static_pca_endpoints_share_a_start_and_stay_above_both_paths(self):
+        from matplotlib.figure import Figure
+        from agent_state_model.visualization import _draw_pca_endpoints
+
+        start = {"coordinates": [0, 0, 0]}
+        rows = [{"color": color, "points": [start, {"coordinates": end}]}
+                for color, end in (("red", [1, 2, 3]), ("blue", [2, 1, 3]))]
+        for dimensions, projection in ((2, None), (3, "3d")):
+            with self.subTest(dimensions=dimensions):
+                axis = Figure().add_subplot(projection=projection)
+                path, = axis.plot(*[[0, 1]] * dimensions)
+                self.assertTrue(_draw_pca_endpoints(axis, rows, dimensions))
+                markers = axis.lines[1:]
+                self.assertEqual([m.get_marker() for m in markers], ["o", "D", "D"])
+                self.assertEqual([m.get_markerfacecolor() for m in markers], ["white", "red", "blue"])
+                for marker in markers:
+                    self.assertEqual(marker.get_markeredgecolor(), "black")
+                    self.assertGreater(marker.get_zorder(), path.get_zorder())
+                    self.assertTrue(marker.get_path_effects())
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "optional Matplotlib not installed")
     def test_static_formats_render_without_a_display(self):
         from agent_state_model.visualization import visualize_states
         self.save([self.row("a", [[0, 1], [1, 0], [3, 4]])])

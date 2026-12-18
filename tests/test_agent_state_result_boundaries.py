@@ -255,7 +255,7 @@ class ResultBoundaryTests(unittest.TestCase):
         self.save(self.metadata(**self.capture(self.cells[:7])))
         output = self.root / "dataset.pt"
         args = parser().parse_args(["prepare", "--results-dir", str(self.root), "--output", str(output),
-                                    "--result-boundary-source", "fastcalo-cells", "--embedding-dim", "16"])
+                                    "--code-boundary-source", "changes", "--embedding-dim", "16"])
         with contextlib.redirect_stdout(io.StringIO()):
             summary = prepare(args)
         data = load_dataset(output)
@@ -289,7 +289,7 @@ class ResultBoundaryTests(unittest.TestCase):
         self.save(self.metadata(**self.capture()))
         output = self.root / "dataset.pt"
         args = parser().parse_args(["prepare", "--results-dir", str(self.root), "--output", str(output),
-                                    "--result-boundary-source", "fastcalo-cells", "--max-exchanges", "1"])
+                                    "--code-boundary-source", "changes", "--max-exchanges", "1"])
         with contextlib.redirect_stdout(io.StringIO()):
             summary = prepare(args)
         sample = torch.load(output, weights_only=True)["samples"][0]
@@ -299,10 +299,40 @@ class ResultBoundaryTests(unittest.TestCase):
         manifest = json.loads(Path(summary["fragment_exports"][0]["manifest_file"]).read_text())
         self.assertEqual(manifest["trajectories"][0]["boundaries"]["rf"]["dataset_mask"], [False] * 94)
 
+    def test_prepare_boundary_defaults_and_independent_overrides(self):
+        from agent_state_model.cli import parser
+        cli = parser()
+        for flags, code, result in (
+            ([], "source-metrics", "fastcalo-cells"),
+            (["--code-boundary-source", "changes"], "changes", "fastcalo-cells"),
+            (["--result-boundary-source", "status"], "source-metrics", "status"),
+            (["--code-boundary-source", "changes", "--result-boundary-source", "status"], "changes", "status"),
+        ):
+            with self.subTest(flags=flags):
+                args = cli.parse_args(["prepare", *flags])
+                self.assertEqual((args.code_boundary_source, args.result_boundary_source), (code, result))
+
+    @unittest.skipIf(torch is None, "optional torch dependency not installed")
+    def test_custom_boundary_file_replaces_both_defaults(self):
+        from agent_state_model.cli import parser, prepare
+        self.messages()
+        self.save(self.metadata())
+        custom = self.root / "custom.json"
+        custom.write_text(json.dumps({"code_features": ["lines"], "result_features": ["error"],
+                                      "runs": {self.run.name: {"cf": [10], "rf": [0.5]}}}))
+        args = parser().parse_args(["prepare", "--results-dir", str(self.root), "--output", str(self.root / "dataset.pt"),
+                                    "--boundaries", str(custom)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = prepare(args)
+        self.assertEqual(summary["code_boundary"]["source"], "custom")
+        self.assertEqual(summary["result_boundary"]["source"], "custom")
+        self.assertEqual(summary["boundary_observed_components"], {"c0": 0, "r0": 0, "cf": 1, "rf": 1})
+
     @unittest.skipIf(torch is None, "optional torch dependency not installed")
     def test_cli_rejects_conflicting_boundary_sources(self):
         from agent_state_model.cli import parser, prepare
-        for options in (["--result-reference", str(DEFAULT_REFERENCE)],
+        for options in (["--result-boundary-source", "status", "--result-reference", str(DEFAULT_REFERENCE)],
+                        ["--boundaries", "unused.json", "--code-boundary-source", "source-metrics"],
                         ["--result-boundary-source", "fastcalo-cells", "--boundaries", "unused.json"]):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "requires|cannot be combined"):
                 prepare(parser().parse_args(["prepare", *options]))
