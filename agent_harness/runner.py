@@ -9,10 +9,10 @@ import re
 import signal
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 from time import sleep as _retry_sleep
 
@@ -26,15 +26,19 @@ from .metrics import METRIC_KEYS, TOKEN_KEYS, _claude_model_usage, aggregate_met
 from .filesystem import blocked_paths, restrict_agent
 from .experiment_environment import ExperimentEnvironment, resolve_environment
 from .holdout import HoldoutValidation, resolve_holdout
-from .fidelity import attach_fidelity, fidelity_passed
+from .fastcalo_sources import check_source_integrity, project_root
+from .fastcalo_managed import ManagedFastCalo
+from .fidelity import attach_fidelity, fidelity_passed, public_cell_feedback, public_regressions
 from .launch import build_environment, describe_launch, redact_configuration
 from .opencode_wait import (BACKGROUND_WAIT_TIMEOUT_KEY, OpenCodeBackgroundWaitTimeout,
                             background_wait_timeout, wait_for_opencode)
 from .opencode_usage import OUTPUT_REASONING_KEY, detect_version, usage_settings
 from .opencode_sessions import settings as opencode_session_settings, snapshot as snapshot_opencode
 from .project_setup import inspect_project_tarball, prepare_project
+from .protected_inputs import ProtectedInputs
 from .processes import process_metadata, process_state_directory, track_process
 from .reporting import configuration_summary
+from .run_deadline import RUN_TIMEOUT_REASON, RunDeadline, RunTimeout
 from .search_policy import (check_opencode_version, guard_codex_mcp,
                             resolve_allow_mcp_servers, resolve_allow_web_search, restrict_tools)
 from .transcripts import _write_private, checkpoint_transcripts, preserve_transcript
@@ -55,6 +59,26 @@ class TaskInterrupted(KeyboardInterrupt):
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _run_timeout(config: dict, exp: dict, agent: dict) -> int:
+    defaults = config.get("defaults") or {}
+    timeout = int(exp.get("timeout_seconds", agent.get("timeout_seconds", defaults.get("timeout_seconds", 900))))
+    if timeout < 1:
+        raise ValueError("timeout_seconds must be positive")
+    return timeout
+
+
+def _mark_run_timeout(result: dict) -> None:
+    result.update(status="timeout", timeout_scope="run", timeout_reason=RUN_TIMEOUT_REASON)
+
+
+def _mark_agent_timeout(result, exp):
+    if exp["_run_deadline"].reserve_seconds:
+        result.update(status="timeout", timeout_scope="development",
+                      timeout_reason="Development time exhausted, remaining time reserved for final validation")
+    else:
+        _mark_run_timeout(result)
 
 
 def derive(config: dict, exp: dict, base: Path, *, check_required_env: bool = True,
@@ -82,9 +106,7 @@ def derive(config: dict, exp: dict, base: Path, *, check_required_env: bool = Tr
         raise FileNotFoundError(f"Prompt file does not exist: {prompt}")
     inference = deep_merge(defaults.get("inference") or {}, agent.get("inference") or {})
     inference = deep_merge(inference, exp.get("inference") or {})
-    timeout = int(exp.get("timeout_seconds", agent.get("timeout_seconds", defaults.get("timeout_seconds", 900))))
-    if timeout < 1:
-        raise ValueError("timeout_seconds must be positive")
+    timeout = _run_timeout(config, exp, agent)
     policy = exp.get("unsupported_policy", agent.get("unsupported_policy", defaults.get("unsupported_policy", "warn")))
     if policy not in ("warn", "error", "ignore"):
         raise ValueError("unsupported_policy must be warn, error, or ignore")
@@ -260,6 +282,8 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
         metadata["sandbox_dir"] = str(sandbox)
     if "_project_setup" in exp:
         metadata["project_setup"] = exp["_project_setup"]
+    if exp.get("_protected_inputs") is not None:
+        metadata["protected_input_files"] = exp["_protected_inputs"].report
     if agent.get("kind") in {"claude", "codex", "opencode"} and agent.get("_resume_session_id") is not None:
         metadata["resumed_from_session_id"] = agent["_resume_session_id"]
     return plan, metadata, agent, cwd, prompt, timeout, policy, extra_env
@@ -296,11 +320,11 @@ def provider_error(result: dict) -> str | None:
 
 
 def _execute_with_retries(config: dict, exp: dict, base: Path, *, run_dir: Path) -> dict:
-    """Retry transient Codex failures within one invocation's timeout budget."""
-    agent, _, _, _, timeout, _, _ = derive(config, exp, base)
+    """Charge provider invocations and their backoff to the same clean run."""
+    agent, _, _, _, _, _, _ = derive(config, exp, base)
     limit = exp.get("provider_retries", agent.get("provider_retries",
                     (config.get("defaults") or {}).get("provider_retries", 3)))
-    deadline = time.monotonic() + timeout
+    deadline = exp["_run_deadline"].development
     history = []
     current = dict(exp)
     directory = run_dir
@@ -308,8 +332,6 @@ def _execute_with_retries(config: dict, exp: dict, base: Path, *, run_dir: Path)
     child_interrupted = False
     try:
         for retry in range(limit + 1):
-            if retry:
-                current["timeout_seconds"] = max(1, int(deadline - time.monotonic()))
             capture_manager = current.get("_state_capture_manager")
             capture_block = (capture_manager.begin(directory, current.get("_resume_session_id"))
                              if capture_manager is not None else None)
@@ -330,7 +352,12 @@ def _execute_with_retries(config: dict, exp: dict, base: Path, *, run_dir: Path)
                 result.update(status="agent_error", agent_error="Codex retry returned a different session than requested")
             if capture_manager is not None:
                 capture_manager.end(capture_block, result)
+            protected = exp.get("_protected_inputs")
+            if protected is not None and not exp["_run_deadline"].expired:
+                result["protected_input_integrity"] = protected.check(exp["_run_deadline"])
             history.append(dict(result))
+            if _input_check_failed(result):
+                break
             message = provider_error(result) or ""
             transient = any(text in message.lower() for text in (
                 "high demand", "overloaded", "temporarily unavailable", "service unavailable",
@@ -353,11 +380,13 @@ def _execute_with_retries(config: dict, exp: dict, base: Path, *, run_dir: Path)
                     break
                 current["_resume_session_id"] = sid
             delay = min(60, min(60, 15 * 2 ** min(retry, 3)) * random.uniform(0.8, 1.2))
-            if deadline - time.monotonic() < delay + 1:
+            if deadline.remaining() < delay + 1:
                 break
             history[-1]["retry_delay_seconds"] = delay
             (directory / "metadata.json").write_text(json.dumps(history[-1], indent=2), encoding="utf-8")
             _retry_sleep(delay)
+            if deadline.expired:
+                break
             directory = run_dir / f"retry-{retry + 1}"
             directory.mkdir(mode=0o700)
     except KeyboardInterrupt:
@@ -476,7 +505,7 @@ def _prepare_project(config: dict, exp: dict, base: Path, *, dry_run: bool = Fal
     if validation is not None:
         protected.extend(validation_protected_paths(validation))
     operation = inspect_project_tarball if dry_run else prepare_project
-    return operation(archive, sandbox, protected_paths=protected)
+    return operation(archive, sandbox, protected_paths=protected, deadline=exp.get("_run_deadline"))
 
 
 def _project_setup_failure(metadata: dict, exp: dict, run_dir: Path, started: float,
@@ -487,8 +516,10 @@ def _project_setup_failure(metadata: dict, exp: dict, run_dir: Path, started: fl
                     status="interrupted" if interrupted else "launch_error", exit_code=None,
                     finished_utc=utcnow(), duration_seconds=round(time.monotonic() - started, 3),
                     metrics=_unavailable_telemetry(error))
-    metadata.setdefault("project_setup", {"prepared": False})["error"] = error
-    if not interrupted:
+    metadata["project_setup"] = {**(metadata.get("project_setup") or {"prepared": False}), "error": error}
+    if isinstance(exc, RunTimeout):
+        _mark_run_timeout(metadata)
+    elif not interrupted:
         metadata["launch_error"] = error
     for filename in ("stdout.txt", "stderr.txt"):
         (run_dir / filename).touch(exist_ok=True)
@@ -511,10 +542,15 @@ def _workspace_options(config: dict, exp: dict, base: Path) -> tuple[Path, dict[
 RECOVERY_STATUSES = frozenset({"timeout", "nonzero_exit"})
 
 
+def _input_check_failed(result: dict) -> bool:
+    return result.get("protected_input_integrity", {}).get("status") == "failed"
+
+
 def recovery_validation_passed(result: dict) -> bool:
     """Require a fresh recovery check after successful process cleanup."""
     validation = result.get("validation") or {}
-    return (result.get("status") in RECOVERY_STATUSES
+    return (not _input_check_failed(result) and result.get("status") in RECOVERY_STATUSES
+            and result.get("timeout_scope") != "run"
             and (result.get("process_cleanup") or {}).get("status") == "completed"
             and validation.get("trigger") == f"after_agent_{result['status']}"
             and validation.get("status") == "passed" and validation.get("exit_code") == 0)
@@ -526,6 +562,8 @@ def conditional_success_reason(result: dict) -> str:
 
 
 def _task_status(result: dict, validation: ValidationSpec | None, *, interrupted: bool = False) -> str:
+    if _input_check_failed(result) or result.get("source_integrity", {}).get("status") == "failed":
+        return "failed"
     if not fidelity_passed(result):
         return "failed"
     if result.get("holdout_validation") is not None and result["holdout_validation"].get("status") != "passed":
@@ -550,11 +588,17 @@ def _record_task_status(result: dict, validation: ValidationSpec | None, *, inte
 
 
 def _continuation_feedback(prompt: Path, validation: dict, destination: Path,
-                           spec: ValidationSpec) -> Path:
+                           spec: ValidationSpec | None, source_errors: list[str]) -> Path:
     sections = [prompt.read_text(encoding="utf-8"),
                 "\n\nHarness validation of the previous attempt failed. Fix the failing checks and retry.",
-                "The completion marker does not override these results.",
-                f"Validation status: {validation['status']}; exit code: {validation.get('exit_code')}"]
+                "The completion marker does not override these results."]
+    if source_errors:
+        sections.append("Source integrity failed. Keep generated files inside build_cuda or build_omp. "
+                        "Remove source symlinks without modifying their targets.")
+        sections.extend(source_errors)
+    if validation:
+        sections.append(f"Validation status: {validation['status']}; exit code: {validation.get('exit_code')}")
+        sections.extend(public_cell_feedback(validation))
     if validation.get("error"):
         sections.append(str(validation["error"]))
     for key in ("stdout_file", "stderr_file"):
@@ -570,7 +614,7 @@ def _continuation_feedback(prompt: Path, validation: dict, destination: Path,
         except OSError as exc:
             tail = f"Unable to read validation log: {type(exc).__name__}"
         sections.append(tail)
-    text = redact_configuration("\n".join(sections), {**os.environ, **spec.env})
+    text = redact_configuration("\n".join(sections), {**os.environ, **(spec.env if spec else {})})
     destination.write_text(text, encoding="utf-8")
     destination.chmod(0o600)
     return destination
@@ -592,13 +636,17 @@ def _continuation_failure(exp: dict, attempt_dir: Path, started: float, exc: Bas
 
 
 def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
-            skip_sandbox_cleanup: bool = False) -> dict:
+            skip_sandbox_cleanup: bool = False,
+            on_continuation: Callable[[int, int, RunDeadline], None] | None = None) -> dict:
     settings = resolve_environment(config, exp, base)
     private_settings = resolve_holdout(config, exp)
     if private_settings["enabled"] and settings["mode"] != "strict":
         raise ValueError("Private held-out validation requires experiment_environment.mode=strict")
+    if "protected_input_files" in exp and settings["mode"] != "strict":
+        raise ValueError("protected_input_files requires experiment_environment.mode=strict")
     if settings["mode"] == "legacy":
-        result = _execute(config, exp, base, dry_run=dry_run, skip_sandbox_cleanup=skip_sandbox_cleanup)
+        result = _execute(config, exp, base, dry_run=dry_run, skip_sandbox_cleanup=skip_sandbox_cleanup,
+                          on_continuation=on_continuation)
         result["experiment_environment"] = {"mode": "legacy", "network": "host"}
         if not dry_run:
             (Path(result["run_dir"]) / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -606,11 +654,14 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
     workspace, _, _ = _workspace_options(config, exp, base)
     isolation = ExperimentEnvironment(settings, workspace)
     exp = dict(exp, _experiment_environment=isolation)
+    if "protected_input_files" in exp:
+        exp["_protected_inputs"] = ProtectedInputs(exp["protected_input_files"], base, isolation)
     if private_settings["enabled"]:
         exp["_holdout_manager"] = HoldoutValidation(private_settings, workspace, isolation)
     result = None
     try:
-        result = _execute(config, exp, base, dry_run=dry_run, skip_sandbox_cleanup=skip_sandbox_cleanup)
+        result = _execute(config, exp, base, dry_run=dry_run, skip_sandbox_cleanup=skip_sandbox_cleanup,
+                          on_continuation=on_continuation)
         return result
     except TaskInterrupted as exc:
         result = exc.result
@@ -629,7 +680,8 @@ def execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
 
 
 def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
-            skip_sandbox_cleanup: bool = False) -> dict:
+             skip_sandbox_cleanup: bool = False,
+             on_continuation: Callable[[int, int, RunDeadline], None] | None = None) -> dict:
     # Resume IDs belong only to retries of this call, never a subsequent run.
     exp = dict(exp)
     exp.pop("_resume_session_id", None)
@@ -640,6 +692,11 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
     if marker is not None and (not isinstance(marker, str) or not marker):
         raise ValueError("successful_marker must be a nonempty string")
     continuation_agent = resolve_agent(config, exp)
+    timeout = _run_timeout(config, exp, continuation_agent)
+    reserve = exp.get("final_validation_reserve_seconds", continuation_agent.get("final_validation_reserve_seconds",
+                      (config.get("defaults") or {}).get("final_validation_reserve_seconds", 0)))
+    if type(reserve) is not int or not 0 <= reserve < timeout:
+        raise ValueError("final_validation_reserve_seconds must be a nonnegative integer below timeout_seconds")
     retries = exp.get("provider_retries", continuation_agent.get("provider_retries",
                       (config.get("defaults") or {}).get("provider_retries", 3)))
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
@@ -670,13 +727,19 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                                                allow_missing_cwd=True)
         validation = resolve_validation(exp, base, default_cwd)
     private = exp.get("_holdout_manager")
+    protected = exp.get("_protected_inputs")
     public_calls = validation.fidelity_calls if validation else []
     private_calls = private.fidelity_calls if private else []
     if "validation" in exp and validation is None and not private_calls:
         raise ValueError("Enable at least one FastCalo fidelity call")
     validation_plan = describe_validation(validation) if validation is not None else None
+    isolation = exp.get("_experiment_environment")
+    managed = None
+    if validation is not None and validation.fastcalo_toolchain:
+        managed = ManagedFastCalo(validation, isolation, project_paths(exp, base)[0])
     continuation = exp.get("continue_prompt_file")
-    if loops and ((marker is None and validation is None) or not isinstance(continuation, str) or not continuation):
+    if loops and ((marker is None and validation is None and not private_calls)
+                  or not isinstance(continuation, str) or not continuation):
         raise ValueError("Continuation requires successful_marker or validation, and continue_prompt_file")
     if continuation is not None:
         if not isinstance(continuation, str) or not continuation:
@@ -686,9 +749,13 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             raise FileNotFoundError(f"Continuation prompt file does not exist: {continuation}")
     if dry_run:
         result = _execute_once(config, exp, base, dry_run=True)
-        if validation is not None and exp.get("_experiment_environment") is not None:
-            validation_plan = describe_validation(ValidationSpec(validation.command, validation.cwd,
-                validation.env, validation.timeout_seconds, execution_environment=exp["_experiment_environment"]))
+        if protected is not None:
+            protected.preflight()
+        if validation is not None and isolation is not None:
+            validation_plan = describe_validation(replace(validation, execution_environment=isolation))
+        if managed:
+            result["cuda_baseline"] = managed.baseline
+        result.update(final_validation_reserve_seconds=reserve, development_timeout_seconds=timeout - reserve)
         setup = _prepare_project(config, exp, base, dry_run=True, validation=validation,
                                  skip_cleanup=skip_sandbox_cleanup)
         if setup is not None:
@@ -703,14 +770,16 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         return result
 
     run_dir = make_run_dir(config, base, exp["name"])
-    isolation = exp.get("_experiment_environment")
+    started = time.monotonic()
+    deadline = RunDeadline(started, timeout, reserve)
+    development = deadline.development
+    exp["_run_deadline"] = deadline
     if isolation is not None:
         isolation.bind_run(run_dir)
     exp["_task_run_dir"] = str(run_dir)
     exp["_restricted_state_dir"] = str(run_dir / "agent-state")
     attempts = []
     continuation_session_id = None
-    started = time.monotonic()
     snapshot = None
     snapshot_error = None
     workspace_root = None
@@ -731,21 +800,42 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             _, setup_metadata, _, _, _, _, _, _ = prepare(config, exp, base, run_dir, allow_missing_cwd=True)
             setup_metadata.update(status="preparing_project", exit_code=None)
             (run_dir / "metadata.json").write_text(json.dumps(setup_metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-            if exp.get("_holdout_manager") is not None:
-                exp["_holdout_manager"].preflight()
+            deadline.check()
+            if protected is not None:
+                protected.preflight(deadline)
+            if private is not None:
+                private.preflight(deadline=deadline)
+                deadline.check()
             if isolation is not None:
-                isolation.start()
+                isolation.start(deadline=deadline)
+                deadline.check()
             setup = _prepare_project(config, exp, base, validation=validation,
                                      skip_cleanup=skip_sandbox_cleanup)
+            if setup is not None:
+                setup_metadata["project_setup"] = setup
+            deadline.check()
+            if protected is not None:
+                protected.prepare(deadline)
             if isolation is not None:
-                isolation.prepare_workspace()
-            setup_metadata["project_setup"] = setup
+                isolation.prepare_workspace(deadline=deadline)
+                deadline.check()
+            if managed:
+                managed.preflight(run_dir, deadline, setup.get("archive_sha256"))
             exp = dict(exp, _project_setup=setup)
             derive(config, exp, base)  # An explicitly selected project cwd must now exist.
         except (Exception, KeyboardInterrupt) as exc:
             setup_failed = True
             interrupted = isinstance(exc, KeyboardInterrupt)
+            if not interrupted and deadline.expired:
+                exc = RunTimeout()
+            if protected is not None and protected.report["status"] != "prepared":
+                protected.report["status"] = "not_prepared"
             result = _project_setup_failure(setup_metadata, exp, run_dir, started, exc)
+            if managed:
+                if managed.baseline["status"] == "planned":
+                    managed.baseline.update(status="not_run", reason="Project or environment setup failed")
+                result["validation"] = dict(validation_plan, status="not_run", exit_code=None,
+                                            reason=managed.baseline.get("reason"))
             snapshot_error = "Workspace baseline unavailable because project setup did not finish"
             found = None
             attempts.append(dict(result, successful_marker_found=found))
@@ -755,7 +845,8 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             workspace_root, metric_subdirectories, metric_loc_exclude = _workspace_options(config, exp, base)
             results_exclusion = run_dir.parent if workspace_root in run_dir.parent.parents else run_dir
             snapshot = WorkspaceSnapshot(workspace_root, exclude_paths=(results_exclusion, process_state_directory()),
-                                         subdirectories=metric_subdirectories, loc_exclude_patterns=metric_loc_exclude)
+                                         subdirectories=metric_subdirectories, loc_exclude_patterns=metric_loc_exclude,
+                                         deadline=deadline)
         except Exception as exc:
             snapshot_error = f"Workspace baseline unavailable: {type(exc).__name__}: {exc}"
         except KeyboardInterrupt:
@@ -767,17 +858,28 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                 result["project_setup"] = exp["_project_setup"]
             found = None
             attempts.append(dict(result, successful_marker_found=found))
-    if not setup_failed and not interrupted and workspace_root is not None:
+    if not setup_failed and not interrupted and workspace_root is not None and not deadline.expired:
         capture_settings = resolve_state_capture(exp, base, workspace_root)
         if capture_settings is not None:
             exp["_state_capture_manager"] = StateCapture(run_dir, capture_settings)
     try:
         for index in range(0 if interrupted or setup_failed else loops + 1):
+            if development.expired:
+                if not attempts:
+                    result = _project_setup_failure({"project_setup": exp.get("_project_setup") or {}},
+                                                    exp, run_dir, started, RunTimeout())
+                    found = None
+                    if not deadline.expired:
+                        _mark_agent_timeout(result, exp)
+                    attempts.append(dict(result, successful_marker_found=found))
+                break
             attempt_exp = dict(exp)
             attempt_dir = run_dir / f"continue-{index}" if index else run_dir
             attempt_started = time.monotonic()
             try:
                 if index:
+                    if on_continuation is not None:
+                        on_continuation(index, loops, deadline)
                     attempt_exp["prompt_file"] = str(continuation)
                     attempt_dir.mkdir(mode=0o700)
                     if session_continuation:
@@ -787,10 +889,12 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                         attempt_exp["_resume_session_id"] = continuation_session_id
                         if continuation_kind == "claude":
                             attempt_exp["_claude_usage_before"] = attempts[-1].get("metrics", {}).get("claude_usage_snapshot")
-                    previous_validation = attempts[-1].get("validation")
-                    if validation is not None and previous_validation and previous_validation["status"] != "passed":
+                    previous_validation = attempts[-1].get("validation") or {}
+                    source_errors = attempts[-1].get("source_integrity", {}).get("errors", [])
+                    if source_errors or (previous_validation and previous_validation["status"] != "passed"):
                         attempt_exp["prompt_file"] = str(_continuation_feedback(
-                            continuation, previous_validation, attempt_dir / "continuation_prompt.txt", validation))
+                            continuation, previous_validation, attempt_dir / "continuation_prompt.txt",
+                            validation, source_errors))
                 result = _execute_with_retries(config, attempt_exp, base, run_dir=attempt_dir)
             except TaskInterrupted as exc:
                 # _execute_once has already stopped the child and saved its metrics.
@@ -827,7 +931,11 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                 result["validation"] = {**validation_plan, "status": "not_run", "exit_code": None}
                 recovery = (result["status"] in RECOVERY_STATUSES
                             and (result.get("process_cleanup") or {}).get("status") == "completed")
-                if not interrupted and (result["status"] == "completed" or recovery):
+                if deadline.expired or result.get("timeout_scope") == "run":
+                    result["validation"]["reason"] = RUN_TIMEOUT_REASON
+                elif _input_check_failed(result):
+                    result["validation"]["reason"] = "Protected input verification failed"
+                elif not interrupted and (result["status"] == "completed" or recovery):
                     validation_started = time.monotonic()
                     trigger = f"after_agent_{result['status']}" if recovery else None
                     try:
@@ -838,14 +946,16 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                             capture_env = {**validation.env, "AGENT_HARNESS_STATE_CAPTURE": "1"}
                             if frozen_reference:
                                 capture_env["AGENT_HARNESS_RESULT_REFERENCE_FILE"] = frozen_reference
-                            validation_spec = ValidationSpec(validation.command, validation.cwd, capture_env, validation.timeout_seconds)
+                            validation_spec = replace(validation, env=capture_env)
                         if isolation is not None:
-                            validation_spec = ValidationSpec(validation_spec.command, validation_spec.cwd,
-                                validation_spec.env, validation_spec.timeout_seconds, execution_environment=isolation)
-                        if recovery:
-                            result["validation"] = run_validation(validation_spec, attempt_dir, trigger=trigger)
-                        else:
-                            result["validation"] = run_validation(validation_spec, attempt_dir)
+                            validation_spec = replace(validation_spec, execution_environment=isolation)
+                        validate = managed.run if managed else run_validation
+                        result["validation"] = validate(validation_spec, attempt_dir, trigger=trigger, deadline=deadline)
+                        if public_calls and attempts:
+                            regressions = public_regressions(attempts[-1].get("validation") or {}, result["validation"])
+                            if regressions:
+                                result["validation"]["regressions"] = regressions
+                                (attempt_dir / "validation/metadata.json").write_text(json.dumps(result["validation"], indent=2))
                         if capture_manager is not None and result.get("state_capture"):
                             capture_manager.bind_validation(result["state_capture"], result["validation"], attempt_dir)
                     except (OSError, ValueError, KeyboardInterrupt) as exc:
@@ -858,20 +968,39 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                             result["validation"]["trigger"] = trigger
                     if result["validation"]["status"] == "interrupted":
                         interrupted = True
+            # Inspect only the submission. Never send private inputs or results to the agent.
+            if (public_calls or private_calls) and not interrupted and not deadline.expired and (
+                    result["status"] == "completed" or result.get("validation", {}).get("trigger")):
+                try:
+                    if private_calls:
+                        project = project_root(private.workspace)
+                    else:
+                        override = validation.env.get("FASTCALO_PROJECT_DIR", os.environ.get("FASTCALO_PROJECT_DIR"))
+                        project = validation.cwd / override if override else project_root(validation.cwd)
+                    result["source_integrity"] = check_source_integrity(project)
+                except KeyboardInterrupt:
+                    interrupted = True
             attach_validation_summary(result.get("validation"))
             _record_task_status(result, validation, interrupted=interrupted)
             (attempt_dir / "metadata.json").write_text(
                 json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
             attempts.append(dict(result, successful_marker_found=found))
-            if interrupted or result["status"] != "completed":
+            if interrupted or development.expired or result["status"] != "completed" or _input_check_failed(result):
                 break
+            if (result.get("validation", {}).get("infrastructure_failure") is True
+                    or result.get("validation", {}).get("process_cleanup", {}).get("status") == "failed"):
+                break
+            if result.get("source_integrity", {}).get("status") == "failed":
+                continue
             if validation is not None:
-                if (result["validation"]["status"] == "passed"
-                        or result["validation"].get("infrastructure_failure") is True):
+                if result["validation"]["status"] == "passed":
                     break
             elif marker is None or found:
                 break
     finally:
+        # Finalizing logs and collecting workspace metrics may finish after
+        # the deadline. A pending private benchmark still needs time to run.
+        expired = deadline.expired
         workspace = _workspace_result(snapshot, snapshot_error, root=workspace_root,
                                       subdirectories=metric_subdirectories, loc_exclude_patterns=metric_loc_exclude)
         if workspace.pop("_interrupted", False):
@@ -879,10 +1008,23 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             if result["status"] == "completed":
                 result["status"] = "interrupted"
     result = dict(result)
-    result.update(run_dir=str(run_dir), attempts=attempts,
+    expired = (expired or result.get("timeout_scope") == "run"
+               or (result.get("validation") or {}).get("timeout_scope") == "run")
+    # Early setup failures can precede the first successful prepare() call.
+    result.update(process_metadata())
+    result.update(run_dir=str(run_dir), attempts=attempts, timeout_seconds=timeout,
+                  final_validation_reserve_seconds=reserve, development_timeout_seconds=timeout - reserve,
                   continue_prompt_file=str(continuation) if continuation else None,
                   successful_marker=marker, successful_marker_found=found,
                   max_continue_loops=loops, continue_loops=len(attempts) - 1)
+    if managed:
+        result["cuda_baseline"] = managed.baseline
+        result["candidates"] = [dict(report["candidate"], attempt=i, validation_status=report["status"],
+                                    regressions=report.get("regressions", []))
+                                for i, attempt in enumerate(attempts)
+                                if (report := attempt.get("validation")) and report.get("candidate")]
+    if protected is not None:
+        result["protected_input_files"] = protected.report
     if exp.get("_state_capture_manager") is not None:
         manager = exp["_state_capture_manager"]
         manager.publish()
@@ -938,16 +1080,35 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         # A public numerical failure should not hide private results on the final
         # submission. Never pass private findings back into the retry loop.
         development_ok = (result["status"] == "completed" or recovery_validation_passed(result)
+                          or result.get("timeout_scope") == "development"
                           or (public_calls and result["status"] == "validation_failed"))
         if (not interrupted and not setup_failed and development_ok
+                and result.get("validation", {}).get("process_cleanup", {}).get("status") != "failed"
                 and (result.get("process_cleanup") or {}).get("status") == "completed"):
-            result["holdout_validation"] = private.run(run_dir)
-            if result["holdout_validation"]["status"] == "interrupted":
-                interrupted = True
-            if result["holdout_validation"]["status"] != "passed" and result["status"] == "completed":
-                result["status"] = "holdout_validation_failed"
+            expired = expired or deadline.expired
+            if protected is not None and not expired and not _input_check_failed(result):
+                result["protected_input_integrity"] = protected.check(deadline)
+                expired = deadline.expired
+            if not expired and not _input_check_failed(result):
+                candidate = (result.get("validation") or {}).get("candidate")
+                binding = {"candidate_sha256": candidate["source_tree_sha256"]} if candidate else {}
+                result["holdout_validation"] = private.run(run_dir, deadline=deadline, **binding)
+                private_status = result["holdout_validation"]["status"]
+                if private_status == "interrupted":
+                    interrupted = True
+                expired = result["holdout_validation"].get("timeout_scope") == "run"
+                if private_status != "passed" and result["status"] == "completed":
+                    result["status"] = "holdout_validation_failed"
+        if _input_check_failed(result):
+            result["holdout_validation"]["reason"] = "Protected input verification failed"
+    if expired and not interrupted:
+        _mark_run_timeout(result)
+        for key in ("validation", "holdout_validation"):
+            if result.get(key, {}).get("status") == "not_run":
+                result[key]["reason"] = RUN_TIMEOUT_REASON
     attach_fidelity(result, public_calls, private_calls)
-    if result["status"] == "completed" and not fidelity_passed(result):
+    if result["status"] == "completed" and (_input_check_failed(result) or not fidelity_passed(result)
+            or result.get("source_integrity", {}).get("status") == "failed"):
         result["status"] = "validation_failed"
     result["duration_seconds"] = round(time.monotonic() - started, 3)
     result["metrics"]["duration_seconds"] = result["duration_seconds"]
@@ -1024,7 +1185,9 @@ def _execute_once(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         metadata.setdefault("exit_code", None)
         note = ("Metrics collection interrupted" if interrupted else
                 f"Invocation setup/finalization failed: {type(exc).__name__}: {exc}")
-        if not interrupted:
+        if isinstance(exc, RunTimeout):
+            _mark_agent_timeout(metadata, exp)
+        elif not interrupted:
             metadata["launch_error"] = f"{type(exc).__name__}: {exc}"
         elif prior_failure:
             metadata["metrics_collection_interrupted"] = True
@@ -1073,7 +1236,11 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
 
     if run_dir is None:
         run_dir = make_run_dir(config, base, exp["name"])
-    plan, metadata, agent, cwd, prompt, timeout, policy, userenv = prepare(config, exp, base, run_dir)
+    deadline = exp["_run_deadline"].development
+    deadline.check()
+    if exp.get("_protected_inputs") is not None:
+        exp["_protected_inputs"].verify(deadline)
+    plan, metadata, agent, cwd, prompt, _, policy, userenv = prepare(config, exp, base, run_dir)
     if exp.get("_capture_invocation") is not None:
         metadata["state_capture"] = exp["_capture_invocation"]
         if metadata["state_capture"]["capture_prompts"]:
@@ -1100,7 +1267,7 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
     metadata["agent_parameters"] = redact_configuration(metadata["agent_parameters"], env)
     if metadata["adapter_kind"] == "claude" and metadata.get("claude_version") is None:
         version, note = detect_claude_version(agent.get("command", "claude"), cwd, env,
-                                             command_prefix=plan.launch_prefix)
+                                             command_prefix=plan.launch_prefix, timeout=min(5, deadline.check()))
         metadata.update(claude_version=version, claude_version_source="detected" if version else "unknown")
         if note:
             metadata["notes"].append(note)
@@ -1108,7 +1275,7 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
         metadata["claude_usage_before"] = exp["_claude_usage_before"]
     if metadata["adapter_kind"] == "opencode" and metadata.get("opencode_version") is None:
         version, note = detect_version(agent.get("command", "opencode"), cwd, env,
-                                       command_prefix=plan.launch_prefix)
+                                       command_prefix=plan.launch_prefix, timeout=min(5, deadline.check()))
         metadata.update(opencode_version=version, opencode_version_source="detected" if version else "unknown")
         if note:
             metadata["notes"].append(note)
@@ -1121,7 +1288,7 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
     resume_id = agent.get("_resume_session_id") or _explicit_resume_id(plan, metadata["adapter_kind"])
     if metadata["adapter_kind"] == "opencode" and metadata.get("opencode_metrics_url") and resume_id:
         opencode_before = snapshot_opencode(metadata["opencode_metrics_url"], resume_id, env,
-                                            api=metadata["opencode_metrics_api"])
+                                            api=metadata["opencode_metrics_api"], timeout=min(20, deadline.check()))
         _write_private(run_dir / "telemetry" / "opencode-before.json",
                        (json.dumps(opencode_before) + "\n").encode(), run_dir)
     if metadata["adapter_kind"] in {"codex", "claude"} and resume_id is not None:
@@ -1164,12 +1331,15 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
         with out_path.open("wb") as out, err_path.open("wb") as err:
             input_fp = prompt.open("rb") if plan.stdin_prompt else open(os.devnull, "rb")
             with input_fp:
+                deadline.check()
                 proc = subprocess.Popen(plan.argv, cwd=cwd, env=env, stdin=input_fp,
                                         stdout=out, stderr=err, start_new_session=True, close_fds=True)
                 try:
                     track_process(proc)
                     if isolation is not None:
                         isolation.track(proc)
+                    timeout = deadline.check()
+                    metadata["effective_timeout_seconds"] = timeout
                     if metadata["adapter_kind"] == "opencode" and metadata[BACKGROUND_WAIT_TIMEOUT_KEY]:
                         returncode = wait_for_opencode(
                             proc, out_path, timeout=timeout,
@@ -1183,8 +1353,9 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                         "without new model or tool activity")
                     metadata["opencode_background_wait"] = redact_configuration(
                         {"session_id": exc.session_id, "jobs": exc.jobs}, env)
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, RunTimeout):
                     status = "timeout"
+                    _mark_agent_timeout(metadata, exp)
                 except KeyboardInterrupt:
                     status = "interrupted"
                     raise
@@ -1208,6 +1379,9 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                         returncode = proc.returncode
         if status == "completed" and returncode != 0:
             status = "nonzero_exit"
+    except RunTimeout:
+        status = "timeout"
+        _mark_agent_timeout(metadata, exp)
     except (OSError, ValueError) as e:
         status = "launch_error"
         exception = f"{type(e).__name__}: {e}"

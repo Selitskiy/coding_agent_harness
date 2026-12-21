@@ -24,13 +24,27 @@ def _measurement(rows, number, expected=None):
               and type(matched) is int and type(row.get("actual_cells")) is int
               and count == matched == row["actual_cells"] and error is not None and error <= 0.01)
     if expected is not None:
-        passed = passed and count == expected and row.get("absolute_tolerance") == 0.01
+        passed = (passed and count == expected and row.get("absolute_tolerance") == 0.01
+                  and row.get("offload_status") == "verified" and row.get("execution_status") == "passed"
+                  and row.get("capture_status") == "complete" and row.get("numerical_status") == "passed"
+                  and type(row.get("target_submits")) is int and row["target_submits"] > 0)
     else:
         submits = row.get("target_submits")
         passed = passed and row.get("inputs_match") is True and type(submits) is int and submits > 0
     return {"status": "passed" if passed else "failed", "expected_cells": count if count is not None else expected,
-            "matched_cells": matched,
-            "maximum_absolute_error": error}
+            "matched_cells": matched, "actual_cells": row.get("actual_cells"),
+            "maximum_absolute_error": error,
+            **{key: row[key] for key in ("numerical_status", "execution_status", "capture_status",
+                                         "offload_status", "failure_stage", "target_submits") if key in row}}
+
+
+def diagnostic_detail(row):
+    details = [f"{name}={row[name + '_status']}" for name in ("numerical", "execution", "capture", "offload")
+               if name + "_status" in row]
+    if row.get("failure_stage"):
+        stage = row["failure_stage"].replace("_", " ").replace("root shutdown", "ROOT shutdown")
+        details.append(f"stage={stage}")
+    return ", ".join(details)
 
 
 def fidelity_results(stage, numbers, report):
@@ -74,6 +88,48 @@ def fidelity_results(stage, numbers, report):
             # Preserve a real numerical failure even if the other backend never ran.
             row["status"] = next(status for status in ("failed", "not_run", "passed") if status in statuses)
     return tests
+
+
+def public_regressions(previous, current):
+    """Only public evidence is available during development."""
+    regressions = []
+    for key, test in previous.get("fidelity_tests", {}).items():
+        if not key.startswith("public_call_") or not test.get("enabled"):
+            continue
+        new = current.get("fidelity_tests", {}).get(key, {}).get("backends", {})
+        for backend, old in test.get("backends", {}).items():
+            now = new.get(backend, {})
+            lost = [name for name, good in (("numerical", "passed"), ("offload", "verified"),
+                                            ("execution", "passed"), ("capture", "complete"))
+                    if old.get(name + "_status") == good and now.get(name + "_status") != good]
+            if lost:
+                label = "CUDA" if backend == "cuda" else "OpenMP"
+                regressions.append(f"Public regression in {label} call {test['call_index'] + 1} "
+                                   f"since the previous attempt ({', '.join(lost)})")
+    return regressions
+
+
+def public_cell_feedback(validation):
+    """Report returned counts separately from IDs shared with the reference."""
+    tests = validation.get("fidelity_tests") or {}
+    lines = []
+    for number, expected in enumerate(PUBLIC_COUNTS, 1):
+        test = tests.get(f"public_call_{number}", {})
+        if not test.get("enabled"):
+            continue
+        for key, label in (("cuda", "CUDA"), ("omp", "OpenMP")):
+            data = test.get("backends", {}).get(key, {})
+            actual = data.get("actual_cells")
+            matched = data.get("matched_cells")
+            actual = actual if type(actual) is int else "unavailable"
+            matched = matched if type(matched) is int else "unavailable"
+            state = data.get("status", test["status"]).upper()
+            lines.append(f"Public call {number} {label} {state} | actual cells {actual}, "
+                         f"expected {expected}, matching IDs {matched}")
+            if detail := diagnostic_detail(data):
+                lines[-1] += " | " + detail
+    lines.extend(validation.get("regressions", []))
+    return lines
 
 
 def attach_fidelity(result, public, private):

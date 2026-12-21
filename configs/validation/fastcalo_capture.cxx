@@ -8,6 +8,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <cstdint>
+#include <limits.h>
 #include <unistd.h>
 
 namespace {
@@ -16,6 +18,7 @@ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 pid_t owner = 0;
 char token[33] = {};
 char backend[8] = {};
+char cuda_runtime[PATH_MAX] = {}, omp_runtime[PATH_MAX] = {};
 unsigned long calls = 0, returned = 0;
 bool selected_calls[2] = {true, false};
 struct Context {
@@ -23,6 +26,8 @@ struct Context {
   bool selected;
   int count = -1;
   bool count_observed = false;
+  unsigned long submits = 0;
+  uint64_t devices = 0;
 };
 thread_local Context* active = nullptr;
 
@@ -35,6 +40,30 @@ template<class F> F next(const char* name) {
   void* symbol = dlsym(RTLD_NEXT, name);
   if (!symbol) fatal(name);
   return reinterpret_cast<F>(symbol);
+}
+
+// Use the configured runtime entry points even when a submitted library
+// defines a symbol with the same name.
+void save_runtime(const char* variable, char* path) {
+  const char* value = std::getenv(variable);
+  if (value && value[0] == '/' && std::strlen(value) < PATH_MAX) std::strcpy(path, value);
+  unsetenv(variable);
+}
+
+template<class F> F runtime(const char* path, const char* name) {
+  if (!path[0]) fatal("missing trusted device runtime");
+  void* library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (!library) fatal(path);
+  void* symbol = dlsym(library, name);
+  if (!symbol) fatal(name);
+  return reinterpret_cast<F>(symbol);
+}
+
+void submitted(int device, int count) {
+  if (active && active->selected && device >= 0 && device < count && device < 63) {
+    ++active->submits;
+    active->devices |= 1ULL << device;
+  }
 }
 
 void finish() {
@@ -57,6 +86,8 @@ __attribute__((constructor)) void start() {
     fatal("missing or invalid capture configuration");
   std::strcpy(token, nonce);
   std::strcpy(backend, mode);
+  save_runtime("FASTCALO_CUDA_RUNTIME", cuda_runtime);
+  save_runtime("FASTCALO_OMP_RUNTIME", omp_runtime);
   if (const char* selection = std::getenv("FASTCALO_CAPTURE_CALLS")) {
     if (!std::strcmp(selection, "2")) selected_calls[0] = false;
     else if (std::strcmp(selection, "1") && std::strcmp(selection, "1,2")) fatal("invalid public call selection");
@@ -87,6 +118,38 @@ void observe_count(void* dst, const void* src, size_t bytes) {
 }
 } // namespace
 
+// CUDA dim3 is three consecutive unsigned integers passed by value.
+struct Dimensions { unsigned x, y, z; };
+extern "C" int cudaLaunchKernel(const void* fn, Dimensions grid, Dimensions block,
+                                  void** args, size_t shared, void* stream) {
+  using Launch = decltype(&cudaLaunchKernel);
+  static Launch real = runtime<Launch>(cuda_runtime, "cudaLaunchKernel");
+  int status = real(fn, grid, block, args, shared, stream);
+  if (!status && active && !std::strcmp(backend, "cuda")) {
+    using Get = int (*)(int*);
+    static Get get = runtime<Get>(cuda_runtime, "cudaGetDevice");
+    static Get count = runtime<Get>(cuda_runtime, "cudaGetDeviceCount");
+    int device, total;
+    if (!get(&device) && !count(&total)) submitted(device, total);
+  }
+  return status;
+}
+
+// The managed profile uses the LLVM 18 libomptarget ABI.
+extern "C" int __tgt_target_kernel(void* loc, int64_t device, int32_t teams,
+                                   int32_t threads, void* host, void* args) {
+  using Launch = decltype(&__tgt_target_kernel);
+  static Launch real = runtime<Launch>(omp_runtime, "__tgt_target_kernel");
+  int status = real(loc, device, teams, threads, host, args);
+  if (!status && active && !std::strcmp(backend, "omp")) {
+    using Get = int (*)();
+    if (device == -1) device = next<Get>("omp_get_default_device")();
+    if (device >= 0 && device < 63 && device != next<Get>("omp_get_initial_device")())
+      submitted(static_cast<int>(device), next<Get>("omp_get_num_devices")());
+  }
+  return status;
+}
+
 extern "C" int cudaMemcpy(void* dst, const void* src, size_t bytes, int kind) {
   using F = int (*)(void*, const void*, size_t, int);
   static F real = next<F>("cudaMemcpy");
@@ -116,7 +179,9 @@ extern "C" int omp_target_memcpy(void* dst, const void* src, size_t bytes, size_
   if (status == 0 && active && active->selected && src_offset == 0) {
     using Initial = int (*)();
     static Initial initial = next<Initial>("omp_get_initial_device");
-    if (dst_device == initial()) observe_count(static_cast<char*>(dst) + dst_offset, src, bytes);
+    if (dst_device == initial() && src_device != initial() && src_device >= 0 &&
+        src_device < next<Initial>("omp_get_num_devices")())
+      observe_count(static_cast<char*>(dst) + dst_offset, src, bytes);
   }
   return status;
 }
@@ -150,6 +215,13 @@ void simulate_hits(float energy, int nhits, Chain0_Args& args) {
         if (std::isfinite(cell.energy)) std::fprintf(output, "%.9g", static_cast<double>(cell.energy));
         else std::fprintf(output, "null");
         std::fprintf(output, "}");
+      }
+      std::fprintf(output, "],\"device_copy\":true,\"offload_evidence\":\"%s\",\"target_submits\":%lu,\"target_devices\":[",
+                   !std::strcmp(backend,"cuda") ? "cuda-launch-kernel" : "llvm-target-kernel-v18", context.submits);
+      const char* sep = "";
+      for (int d = 0; d < 63; ++d) if (context.devices & (1ULL << d)) {
+        std::fprintf(output, "%s%d", sep, d);
+        sep = ",";
       }
       std::fprintf(output, "]}\n");
     }

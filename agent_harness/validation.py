@@ -14,6 +14,7 @@ from .config import resolve_args, resolve_path
 from .fidelity import call_numbers, fidelity_results
 from .launch import describe_launch, redact_configuration
 from .processes import ownership_environment, track_process
+from .run_deadline import RUN_TIMEOUT_REASON, RunDeadline, RunTimeout
 from .numerical_summary import attach_validation_summary
 
 
@@ -24,6 +25,7 @@ class ValidationSpec:
     env: dict[str, str]
     timeout_seconds: int
     execution_environment: object | None = None
+    fastcalo_toolchain: Path | None = None
 
     @property
     def fidelity_calls(self):
@@ -38,10 +40,18 @@ def resolve_validation(exp: dict, base: Path, default_cwd: Path) -> ValidationSp
     value = exp["validation"]
     if not isinstance(value, dict):
         raise ValueError("validation must be an object")
-    unknown = set(value) - {"command", "cwd", "env", "timeout_seconds", "fidelity_calls"}
+    unknown = set(value) - {"command", "cwd", "env", "timeout_seconds", "fidelity_calls", "fastcalo_toolchain"}
     if unknown:
         raise ValueError("Unknown validation fields: " + ", ".join(sorted(map(str, unknown))))
     command = value.get("command")
+    profile = None
+    if "fastcalo_toolchain" in value:
+        profile = value["fastcalo_toolchain"]
+        if not isinstance(profile, str) or not profile.strip() or any(k in value for k in ("command", "env", "cwd")):
+            raise ValueError("validation.fastcalo_toolchain requires a path and provides its own command, env and cwd")
+        profile = resolve_path(profile, base)
+        worker = Path(__file__).resolve().parents[1] / "configs/validation/fastcalo_holdout_worker.py"
+        command = ["/usr/bin/python3", "-I", str(worker), "/run/holdout-input.json"]
     if (not isinstance(command, list) or not command
             or not all(isinstance(arg, str) and "\0" not in arg for arg in command)
             or not command[0].strip()):
@@ -63,11 +73,11 @@ def resolve_validation(exp: dict, base: Path, default_cwd: Path) -> ValidationSp
             raise ValueError("validation.env values must be non-null scalar values")
         env[name] = str(item)
     command = resolve_args(command, base)
-    fastcalo = any(Path(arg).name == "fastcalo.sh" for arg in command)
+    fastcalo = profile is not None or any(Path(arg).name == "fastcalo.sh" for arg in command)
     if "AGENT_HARNESS_PUBLIC_CALLS" in env:
         raise ValueError("Set validation.fidelity_calls instead of AGENT_HARNESS_PUBLIC_CALLS")
     if "fidelity_calls" in value and not fastcalo:
-        raise ValueError("validation.fidelity_calls requires fastcalo.sh")
+        raise ValueError("validation.fidelity_calls requires fastcalo.sh or fastcalo_toolchain")
     if fastcalo:
         calls = call_numbers(value.get("fidelity_calls", [1, 2]), "validation")
         if not calls:
@@ -75,12 +85,14 @@ def resolve_validation(exp: dict, base: Path, default_cwd: Path) -> ValidationSp
         env["AGENT_HARNESS_PUBLIC_CALLS"] = ",".join(map(str, calls))
     return ValidationSpec(command=command,
                           cwd=resolve_path(cwd, base) if cwd is not None else Path(default_cwd).resolve(),
-                          env=env, timeout_seconds=timeout)
+                          env=env, timeout_seconds=timeout, fastcalo_toolchain=profile)
 
 
 def validation_protected_paths(spec: ValidationSpec) -> list[Path]:
     """Identify explicitly named validator inputs that sandbox reset must preserve."""
     paths = set()
+    if spec.fastcalo_toolchain:
+        paths.add(spec.fastcalo_toolchain)
     script_suffixes = {".sh", ".bash", ".py", ".pl", ".rb", ".js", ".mjs", ".cjs"}
     for index, arg in enumerate(spec.command):
         value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
@@ -108,6 +120,10 @@ def _description(spec: ValidationSpec, env: dict[str, str], extra_overrides: dic
 
 def describe_validation(spec: ValidationSpec) -> dict:
     """Describe a planned validator without touching its working directory or logs."""
+    if spec.fastcalo_toolchain:
+        return {"status": "planned", "mode": "managed_fastcalo", "timeout_seconds": spec.timeout_seconds,
+                "fastcalo_toolchain": str(spec.fastcalo_toolchain), "fidelity_calls": spec.fidelity_calls,
+                "argv_redacted": spec.command, "cwd": str(spec.cwd), "clean_builds": True}
     env = _environment(spec)
     isolation = spec.execution_environment
     if isolation is None:
@@ -167,8 +183,11 @@ def _public_preparation_errors(result: dict) -> None:
         result.update(error=error, infrastructure_failure=infrastructure_only)
 
 
-def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | None = None) -> dict:
+def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | None = None,
+                   deadline: RunDeadline | None = None) -> dict:
     """Run one validator with separate logs, without reading an agent's output."""
+    if spec.fastcalo_toolchain:
+        raise ValueError("Managed FastCalo requires a successful pre-agent baseline")
     directory = (Path(attempt_dir) / "validation").resolve()
     extra = {"AGENT_HARNESS_VALIDATION_DIR": str(directory)}
     env = {**_environment(spec), **extra}
@@ -181,30 +200,49 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
     started = time.monotonic()
     proc = None
     try:
+        if deadline:
+            deadline.check()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         (directory / "fastcalo-result.json").unlink(missing_ok=True)
         command = spec.command
         isolation = spec.execution_environment
         if isolation is not None:
-            command, env = isolation.validation_launch(spec, directory, env)
+            command, env = isolation.validation_launch(spec, directory, env, deadline=deadline)
             result.update(_description(spec, env, {**extra, **isolation.child_environment({})}, command=command))
             result["experiment_environment"] = isolation.describe()
             if trigger is not None:
                 result["trigger"] = trigger
         with stdout_file.open("wb") as stdout, stderr_file.open("wb") as stderr:
+            if deadline:
+                deadline.check()
             proc = subprocess.Popen(command, cwd=spec.cwd, env=env, stdin=subprocess.DEVNULL,
                                     stdout=stdout, stderr=stderr, start_new_session=True, close_fds=True)
             track_process(proc)
             if isolation is not None:
                 isolation.track(proc)
+            remaining = deadline.check() if deadline else float("inf")
+            timeout = min(spec.timeout_seconds, remaining)
+            result["effective_timeout_seconds"] = timeout
             try:
-                code = proc.wait(timeout=spec.timeout_seconds)
+                code = proc.wait(timeout=timeout)
                 result["status"] = "passed" if code == 0 else "failed"
                 if isolation is not None or env.get("AGENT_HARNESS_STATE_CAPTURE") == "1":
                     _stop_process_group(proc)
             except subprocess.TimeoutExpired:
+                if remaining <= spec.timeout_seconds:
+                    raise RunTimeout() from None
                 result.update(status="timeout", error=f"Validation timed out after {spec.timeout_seconds} seconds")
                 _stop_process_group(proc)
+    except RunTimeout:
+        result.update(status="timeout" if proc is not None else "not_run",
+                      timeout_scope="run", reason=RUN_TIMEOUT_REASON)
+        if proc is not None:
+            try:
+                _stop_process_group(proc)
+            except OSError as exc:
+                result["process_cleanup"] = {"status": "failed", "error": redact_configuration(str(exc), env)}
+            else:
+                result["process_cleanup"] = {"status": "completed"}
     except KeyboardInterrupt:
         result.update(status="interrupted", error="Validation interrupted")
         if proc is not None:
@@ -224,6 +262,11 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
                 result.update(numerical_validation=numerical, numerical_validation_file=str(numerical_file))
         except (OSError, ValueError) as exc:
             result["numerical_validation_error"] = f"Unable to read numerical report: {exc}"
+    return finish_validation(spec, directory, result, env)
+
+
+def finish_validation(spec, directory, result, env):
+    """Apply the same required-call gate to shell and managed validation."""
     if spec.fidelity_calls:
         result["fidelity_tests"] = fidelity_results("public", spec.fidelity_calls, result)
         report = result.get("numerical_validation") or {}

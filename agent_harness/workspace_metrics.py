@@ -21,6 +21,8 @@ from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
+from .run_deadline import RunDeadline, RunTimeout
+
 
 LINE_KEYS = ("lines_added", "lines_removed")
 FILE_KEYS = ("files_modified", "files_deleted", "files_created")
@@ -173,7 +175,7 @@ class WorkspaceSnapshot:
 
     def __init__(self, cwd: Path, exclude_paths: Iterable[Path] = (), *,
                  subdirectories: dict[str, str | Path] | None = None,
-                 loc_exclude_patterns: Iterable[str] = ()):
+                 loc_exclude_patterns: Iterable[str] = (), deadline: RunDeadline | None = None):
         self.cwd = Path(cwd).resolve()
         self._subdirectories = _scopes(self.cwd, subdirectories)
         self._loc_exclude_patterns = validate_loc_exclude_patterns(loc_exclude_patterns)
@@ -190,6 +192,7 @@ class WorkspaceSnapshot:
         self._baseline: dict[str, _Entry] = {}
         self._ignored_initial: set[str] = set()
         self._git = False
+        self._baseline_deadline = deadline
         try:
             self._tmp = tempfile.TemporaryDirectory(prefix="agent-harness-workspace-")
             self._exclude.append(Path(self._tmp.name))
@@ -209,6 +212,9 @@ class WorkspaceSnapshot:
             self._scan_failed = True
             self._result = self._unavailable()
             self.close()
+        finally:
+            # The final comparison must still preserve changes after timeout.
+            self._baseline_deadline = None
 
     def _unavailable(self) -> dict:
         return {**{key: value for key, value in _unknown_summary().items() if key != "files"},
@@ -223,8 +229,9 @@ class WorkspaceSnapshot:
     def _git_names(self, *, ignored: bool = False) -> set[str] | None:
         args = ["git", "-C", str(self.cwd), "ls-files", "-z", "--exclude-standard"]
         args += ["--others", "--ignored"] if ignored else ["--cached", "--others"]
+        timeout = min(10, self._baseline_deadline.check()) if self._baseline_deadline else 10
         try:
-            proc = subprocess.run(args + ["--", "."], capture_output=True, timeout=10)
+            proc = subprocess.run(args + ["--", "."], capture_output=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if proc.returncode:
@@ -234,6 +241,8 @@ class WorkspaceSnapshot:
     def _walk(self) -> Iterable[Path]:
         pending = [self.cwd]
         while pending:
+            if self._baseline_deadline:
+                self._baseline_deadline.check()
             directory = pending.pop()
             try:
                 with os.scandir(directory) as entries:
@@ -272,6 +281,8 @@ class WorkspaceSnapshot:
             with path.open("rb") as source, saved.open("wb") as dest:
                 before = os.fstat(source.fileno())
                 while block := source.read(1024 * 1024):
+                    if self._baseline_deadline:
+                        self._baseline_deadline.check()
                     digest.update(block)
                     size += len(block)
                     binary = binary or b"\0" in block
@@ -295,6 +306,8 @@ class WorkspaceSnapshot:
                 saved = None
             encoding_kind = "binary" if binary else "text" if valid_utf8 else "non_utf8"
             return _Entry("regular", digest.hexdigest(), mode, saved, encoding_kind)
+        except RunTimeout:
+            raise
         except FileNotFoundError:
             # Git lists tracked files deleted from the working tree as well.
             return None
@@ -307,6 +320,8 @@ class WorkspaceSnapshot:
         paths = self._walk() if names is None else (self.cwd / name for name in names)
         entries = {}
         for path in paths:
+            if self._baseline_deadline:
+                self._baseline_deadline.check()
             if self._excluded(path):
                 continue
             # Cached Git paths may remain below a directory replaced by a link.

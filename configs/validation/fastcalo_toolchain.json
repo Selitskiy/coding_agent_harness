@@ -1,0 +1,19 @@
+{
+  "data_directory": "~/FastCaloSimInputs",
+  "jobs": 4,
+  "toolchain": {
+    "cmake": "/home/atif/packages/cmake-4.2.0-rc4-linux-x86_64/bin/cmake",
+    "cc": "/home/atif/spack/opt/spack/linux-ubuntu22.04-zen3/gcc-11.4.0/llvm-18.1.3-nkakchhm5usrs5z5yd4x6grmr4bmpxrc/bin/clang",
+    "cxx": "/home/atif/spack/opt/spack/linux-ubuntu22.04-zen3/gcc-11.4.0/llvm-18.1.3-nkakchhm5usrs5z5yd4x6grmr4bmpxrc/bin/clang++",
+    "nvcc": "/usr/local/cuda/bin/nvcc",
+    "make": "/usr/bin/gmake",
+    "root": "/home/atif/packages/root-6.30.04-gcc11.4",
+    "cxx_flags": "-I/usr/include/ -I/usr/include/c++/11/ -I/usr/local/cuda/include/  -I/home/atif/packages/OpenBLAS/install/include -L/home/atif/packages/OpenBLAS/install/lib -lopenblas",
+    "cuda_flags": "",
+    "build_type": "RelWithDebInfo",
+    "cuda_architectures": "86",
+    "omp_runtime": "/home/atif/spack/opt/spack/linux-ubuntu22.04-zen3/gcc-11.4.0/llvm-18.1.3-nkakchhm5usrs5z5yd4x6grmr4bmpxrc/lib/libomptarget.so",
+    "cuda_runtime": "/usr/local/cuda/lib64/libcudart.so",
+    "openblas": "/home/atif/packages/OpenBLAS/install/lib/libopenblas.so"
+  }
+}

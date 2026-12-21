@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -15,6 +16,7 @@ from agent_harness.cli import main
 from agent_harness.launch import build_environment
 from agent_harness.processes import (ROOT_ENV, RUN_ID_ENV, Process, ProcessCleanupError, ProcessRun,
                                      _alive, _atomic_json, _process, _snapshot)
+from agent_harness.project_setup import prepare_project
 
 
 WORKER = r'''
@@ -293,25 +295,132 @@ class CliProcessCleanupTests(unittest.TestCase):
             'agents': {'generic': {'kind': 'generic', 'command': [sys.executable, '-c', "print('DONE')"]}},
             'experiments': [{'name': 'task', 'agent': 'generic', 'prompt_file': str(self.prompt)}],
         }))
-        self.manager = ProcessRun(self.root, use_cgroup=False)
-        manager_patch = patch('agent_harness.cli.ProcessRun', return_value=self.manager)
+        self.managers = []
+
+        def make_manager(root, **kwargs):
+            manager = ProcessRun(self.root, use_cgroup=False, **kwargs)
+            self.managers.append(manager)
+            return manager
+
+        manager_patch = patch('agent_harness.cli.ProcessRun', side_effect=make_manager)
         manager_patch.start()
         self.addCleanup(manager_patch.stop)
 
-    def test_cleanup_runs_once_before_repeats_and_is_saved_in_metadata(self):
-        with patch.object(self.manager, '_cleanup', wraps=self.manager._cleanup) as cleanup, \
-                contextlib.redirect_stdout(io.StringIO()):
+    def test_cleanup_before_each_repeat_and_experiment_is_saved_in_metadata(self):
+        config = json.loads(self.config.read_text())
+        config['experiments'].append(dict(config['experiments'][0], name='other'))
+        self.config.write_text(json.dumps(config))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
             status = main(['-c', str(self.config), '--repeat', '2'])
         self.assertEqual(status, 0)
-        cleanup.assert_called_once()
-        results = list((self.root / 'results').glob('*/metadata.json'))
-        self.assertEqual(len(results), 2)
-        for result in results:
-            metadata = json.loads(result.read_text())
-            self.assertEqual(metadata['harness_run_id'], self.manager.run_id)
-            self.assertEqual(metadata['startup_process_cleanup']['status'], 'completed')
+        self.assertIn('task: starting run 2/2', output.getvalue())
+        results = [json.loads(path.read_text()) for path in (self.root / 'results').glob('*/metadata.json')]
+        by_id = {result['harness_run_id']: result for result in results}
+        self.assertEqual(len(by_id), 4)
+        self.assertEqual(len(self.managers), 4)
+        previous = []
+        for manager in self.managers:
+            metadata = by_id[manager.run_id]
+            report = metadata['startup_process_cleanup']
+            self.assertEqual(report['status'], 'completed')
+            self.assertEqual(report['mode'], 'before_each_run')
+            self.assertEqual(report['previous_runs'], previous)
+            self.assertFalse(manager.started)
+            previous = [manager.run_id]
             self.assertEqual(metadata['metrics']['files_modified'], 0)
             self.assertEqual(metadata['metrics']['files_created'], 0)
+
+    def test_modes_and_overrides_apply_to_the_full_schedule(self):
+        config = json.loads(self.config.read_text())
+        config['defaults']['process_cleanup'] = 'startup_only'
+        task = config['experiments'][0]
+        config['experiments'] = [dict(task, repeat=2), dict(task, name='off', process_cleanup='disabled'),
+                                 dict(task, name='on', process_cleanup='before_each_run'), task]
+        self.config.write_text(json.dumps(config))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['-c', str(self.config)]), 0)
+        self.assertEqual([m.report['status'] for m in self.managers],
+                         ['completed', 'skipped', 'skipped', 'completed', 'skipped'])
+        self.assertEqual(set(self.managers[3].report['previous_runs']),
+                         {m.run_id for m in self.managers[:3]})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['-c', str(self.config), '--skip-process-cleanup']), 0)
+        self.assertEqual([m.report['status'] for m in self.managers[5:]], ['skipped'] * 5)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'detached process tracking uses procfs')
+    def test_leftover_is_killed_before_second_sandbox_reset(self):
+        archive = self.root / 'initial.tar'
+        with tarfile.open(archive, 'w') as stream:
+            stream.add(self.prompt, arcname='project/seed.txt')
+        config = json.loads(self.config.read_text())
+        config['experiments'][0].update(repeat=2, initial_project_tarball=str(archive),
+                                        sandbox_dir=str(self.root / 'sandbox'))
+        self.config.write_text(json.dumps(config))
+
+        def background_job():
+            script = ('import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                      'print("ready", flush=True); time.sleep(60)')
+            job = subprocess.Popen([sys.executable, '-c', script], start_new_session=True,
+                                   stdout=subprocess.PIPE, text=True)
+            self.addCleanup(job.wait, timeout=5)
+            self.addCleanup(job.kill)
+            with job.stdout:
+                self.assertEqual(job.stdout.readline().strip(), 'ready')
+            return job
+
+        unrelated = background_job()
+        leftover = None
+        before_reset = []
+
+        def restore(*args, **kwargs):
+            nonlocal leftover
+            if leftover is not None:
+                before_reset.append(leftover.poll())
+            result = prepare_project(*args, **kwargs)
+            if leftover is None:
+                # Detached, unregistered helper with only the first run's environment markers.
+                leftover = background_job()
+            return result
+
+        with patch('agent_harness.runner.prepare_project', side_effect=restore), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = main(['-c', str(self.config), '--process-cleanup-grace-seconds', '0.1'])
+        self.assertEqual(status, 0)
+        self.assertEqual(before_reset, [-signal.SIGKILL])
+        self.assertIsNone(unrelated.poll())
+        reports = [json.loads(path.read_text()) for path in (self.root / 'results').glob('*/metadata.json')]
+        second = next(r for r in reports if r['harness_run_id'] == self.managers[1].run_id)
+        self.assertEqual(second['startup_process_cleanup']['terminated_pids'], [leftover.pid])
+        self.assertEqual(second['startup_process_cleanup']['killed_pids'], [leftover.pid])
+        self.assertIn('SIGTERM=1, SIGKILL=1', Path(second['terminal_summary_file']).read_text())
+
+    def test_failed_second_cleanup_stops_remaining_runs(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(ProcessRun, '_cleanup', side_effect=[
+                {'status': 'completed'}, ProcessCleanupError('survivors')]), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = main(['-c', str(self.config), '--repeat', '3'])
+        self.assertEqual(status, 2)
+        self.assertIn('survivors', errors.getvalue())
+        self.assertEqual(len(self.managers), 2)
+        self.assertEqual(len(list((self.root / 'results').glob('*/metadata.json'))), 1)
+
+    def test_invalid_cleanup_mode_stops_before_any_runs(self):
+        for scope in ('defaults', 'experiment'):
+            for value in (None, False, 'once', {}):
+                with self.subTest(scope=scope, value=value):
+                    config = json.loads(self.config.read_text())
+                    config['experiments'].append(dict(config['experiments'][0], name='second'))
+                    target = config['defaults'] if scope == 'defaults' else config['experiments'][-1]
+                    target['process_cleanup'] = value
+                    invalid = self.root / 'invalid.json'
+                    invalid.write_text(json.dumps(config))
+                    errors = io.StringIO()
+                    with contextlib.redirect_stderr(errors):
+                        self.assertEqual(main(['-c', str(invalid)]), 2)
+                    self.assertIn('process_cleanup', errors.getvalue())
+                    self.assertEqual(self.managers, [])
 
     def test_validator_inherits_and_reports_the_protected_ownership_markers(self):
         config = json.loads(self.config.read_text())
@@ -325,24 +434,24 @@ class CliProcessCleanupTests(unittest.TestCase):
             self.assertEqual(main(['-c', str(self.config)]), 0)
         metadata = json.loads(next((self.root / 'results').glob('*/metadata.json')).read_text())
         validation = metadata['validation']
-        self.assertEqual(validation['environment_overrides'][RUN_ID_ENV], self.manager.run_id)
-        self.assertEqual(json.loads(Path(validation['stdout_file']).read_text()), self.manager.run_id)
+        self.assertEqual(validation['environment_overrides'][RUN_ID_ENV], self.managers[0].run_id)
+        self.assertEqual(json.loads(Path(validation['stdout_file']).read_text()), self.managers[0].run_id)
 
     def test_list_skips_process_inspection_and_dry_run_only_previews(self):
-        with patch.object(self.manager, 'start') as start, \
+        with patch.object(ProcessRun, 'start') as start, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(['-c', str(self.config), '--list']), 0)
         start.assert_not_called()
         output = io.StringIO()
         before = set(self.root.rglob('*'))
-        with patch.object(self.manager, 'start') as start, contextlib.redirect_stdout(output):
+        with patch.object(ProcessRun, 'start') as start, contextlib.redirect_stdout(output):
             self.assertEqual(main(['-c', str(self.config), '--dry-run']), 0)
         start.assert_not_called()
         self.assertEqual(json.loads(output.getvalue())['startup_process_cleanup']['status'], 'planned')
         self.assertEqual(set(self.root.rglob('*')), before)
 
     def test_cleanup_failure_does_not_launch_experiment(self):
-        with patch.object(self.manager, 'start', side_effect=ProcessCleanupError('survivors')), \
+        with patch.object(ProcessRun, 'start', side_effect=ProcessCleanupError('survivors')), \
                 patch('agent_harness.cli.execute') as execute, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(main(['-c', str(self.config)]), 2)
         execute.assert_not_called()
@@ -350,7 +459,7 @@ class CliProcessCleanupTests(unittest.TestCase):
     def test_invalid_grace_is_rejected_before_process_inspection(self):
         for value in ('-1', 'nan', 'inf'):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), \
-                    patch.object(self.manager, 'start') as start:
+                    patch.object(ProcessRun, 'start') as start:
                 with self.assertRaises(SystemExit):
                     main(['-c', str(self.config), '--process-cleanup-grace-seconds', value])
                 start.assert_not_called()

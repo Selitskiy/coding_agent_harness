@@ -28,13 +28,14 @@ def usage_scope(version: str | None, requested: str = "auto") -> str | None:
     return "session_cumulative" if tuple(map(int, version.split("."))) >= (2, 1, 277) else "invocation"
 
 
-def detect_version(command, cwd: Path, env: dict, *, command_prefix: list[str] | None = None) -> tuple[str | None, str | None]:
+def detect_version(command, cwd: Path, env: dict, *, command_prefix: list[str] | None = None,
+                   timeout: float = 5) -> tuple[str | None, str | None]:
     argv = argv_parts(command)
     if len(argv) != 1 or Path(argv[0]).name not in {"claude", "claude.exe"}:
         return None, "Claude version probe skipped for a custom command; set claude_version or claude_usage_scope."
     try:
         result = subprocess.run([*(command_prefix or []), *argv, "--version"], cwd=cwd, env=env,
-                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None, "Claude version probe failed; resumed cumulative usage requires an explicit scope."
     match = re.fullmatch(r"(?:Claude Code\s+)?(\d+\.\d+\.\d+)(?:\s+\(Claude Code\))?\s*", result.stdout)

@@ -1,4 +1,4 @@
-"""Own process lifetimes across CLI launches without matching agent names."""
+"""Track and clean up independent runs without matching agent names."""
 from __future__ import annotations
 
 import errno
@@ -146,7 +146,7 @@ def process_state_directory() -> Path:
 
 
 class ProcessRun:
-    """One fresh CLI launch, shared by all experiments, retries and repeats.
+    """One independent run, shared by its retries, continuations and validators.
 
     State is checkout-local, outside project sandboxes. Only startup holds the
     flock; the old harness can finalize its own manifest during replacement.
@@ -527,17 +527,19 @@ class ProcessRun:
         selected = None
         try:
             snapshot = _snapshot()
-            selected = self._collect([self.record], snapshot, {})
-            self.record["processes"] = [p.identity() for p in selected.values() if p.pid != os.getpid()]
-            # A completed embedded main() must not leave its caller registered
-            # as an old harness. Keep descendants' records for the next launch.
+            # The controller continues into the next run. Exclude it both as
+            # an owner and as a cgroup member so unrelated children of an
+            # embedded main() caller cannot become targets of the next sweep.
+            snapshot.pop(os.getpid(), None)
             self.record["owner"] = None
+            selected = self._collect([self.record], snapshot, {})
+            self.record["processes"] = [p.identity() for p in selected.values()]
             self._save()
         finally:
             try:
                 if self._original_cgroup is not None:
                     (self._original_cgroup / "cgroup.procs").write_text(str(os.getpid()))
-                    if selected is not None and not selected.keys() - {os.getpid()}:
+                    if selected is not None and not selected:
                         self._remove_cgroup(self._cgroup(self.record))
             finally:
                 _active = None

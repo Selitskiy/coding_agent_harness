@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from .config import argv_parts, deep_merge, resolve_agent, resolve_path
 from .processes import _boot_identity, _linux_process, _matches
+from .run_deadline import RunDeadline
 
 
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
@@ -213,12 +214,16 @@ def _check_server_file(path: Path) -> None:
         _check_servers(value)
 
 
-def materialize_hardlinks(root: Path) -> int:
+def materialize_hardlinks(root: Path, deadline: RunDeadline | None = None) -> int:
     """Break writable aliases before mounting a reused workspace or build tree."""
     count = 0
     for directory, dirs, files in os.walk(root, followlinks=False):
+        if deadline:
+            deadline.check()
         dirs[:] = [name for name in dirs if not (Path(directory) / name).is_symlink()]
         for name in files:
+            if deadline:
+                deadline.check()
             path = Path(directory) / name
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
@@ -252,6 +257,7 @@ class ExperimentEnvironment:
         self.inputs: set[Path] = set()
         self.executable_aliases: dict[Path, Path] = {}
         self.blocks: list[Path] = []
+        self.protected_input_dirs: list[Path] = []
         self.output_errors: list[str] = []
         self.hardlinks = 0
         self.policies = {}
@@ -381,6 +387,11 @@ class ExperimentEnvironment:
             prefix += ["--dev-bind", value, value]
         prefix += ["--bind" if role == "agent" else "--ro-bind",
                    str(workspace_source or self.workspace), str(self.workspace)]
+        # Mount these after the writable workspace so its bind cannot hide
+        # them. Validators and private builds already get read-only sources.
+        if role == "agent" and not preflight:
+            for path in self.protected_input_dirs:
+                prefix += ["--ro-bind", str(path), str(path)]
         for path in writable:
             prefix += ["--bind", str(path), str(path)]
         if preflight:
@@ -540,7 +551,7 @@ class ExperimentEnvironment:
         plan.notes.append("Strict filesystem environment; host networking is inherited.")
         return prefix
 
-    def start(self) -> None:
+    def start(self, *, deadline: RunDeadline | None = None) -> None:
         if sys.platform != "linux":
             raise ValueError("Strict experiment environments require Linux")
         _private_directory(self.store.parent)
@@ -559,7 +570,9 @@ class ExperimentEnvironment:
                        "controller": owner.identity(), "storage_device": self.storage.stat().st_dev,
                        "storage_inode": self.storage.stat().st_ino, "run_dir": str(self.run_dir), "status": "preparing"}
         self._save()
-        self._preflight()
+        self._preflight(deadline)
+        if deadline:
+            deadline.check()
         # Registry mutations and cleanup are serialized independently of the
         # workspace lock, so unrelated workspaces may run concurrently.
         self._lock("registry.lock")
@@ -569,6 +582,8 @@ class ExperimentEnvironment:
         finally:
             os.close(self.locks.pop())
         for value in self.settings["copy_home_paths"]:
+            if deadline:
+                deadline.check()
             source = self.home / value
             self._check_readonly(source)
             # Reject links in *every* source component, not only the leaf.
@@ -585,7 +600,7 @@ class ExperimentEnvironment:
         self.record["status"] = "active"
         self._save()
 
-    def _preflight(self) -> None:
+    def _preflight(self, deadline: RunDeadline | None = None) -> None:
         script = r'''
 import os, pathlib, subprocess, sys
 def denied(fn):
@@ -621,8 +636,9 @@ p.unlink(); link.unlink()
             os.set_inheritable(inherited, True)
             try:
                 command = prefix + ["/usr/bin/python3", "-I", "-c", script, str(self.storage / "canary"), str(inherited)]
+                timeout = min(20, deadline.check()) if deadline else 20
                 proc = subprocess.run(command, env=self.child_environment(os.environ), stdin=subprocess.DEVNULL,
-                                      capture_output=True, text=True, timeout=20, close_fds=True)
+                                      capture_output=True, text=True, timeout=timeout, close_fds=True)
             finally:
                 os.close(inherited)
         finally:
@@ -636,8 +652,8 @@ p.unlink(); link.unlink()
         self.preflight = {"status": "passed", "checks": ["readonly", "hidden_host_paths", "minimal_root",
                           "managed_home", "symlinks", "hardlinks", "child_process", "inherited_fds", "no_new_privs", "capabilities"]}
 
-    def prepare_workspace(self) -> None:
-        self.hardlinks += materialize_hardlinks(self.workspace)
+    def prepare_workspace(self, *, deadline: RunDeadline | None = None) -> None:
+        self.hardlinks += materialize_hardlinks(self.workspace, deadline)
 
     def track(self, proc: subprocess.Popen) -> None:
         process = _linux_process(proc.pid)
@@ -661,14 +677,15 @@ p.unlink(); link.unlink()
         except (OSError, ValueError, RecursionError) as exc:
             self.output_errors.append(f"{type(exc).__name__}: {exc}")
 
-    def validation_launch(self, spec, directory: Path, env: dict, *, planning: bool = False) -> tuple[list[str], dict]:
+    def validation_launch(self, spec, directory: Path, env: dict, *, planning: bool = False,
+                          deadline: RunDeadline | None = None) -> tuple[list[str], dict]:
         writable = []
         for value in self.settings["validation_writable_paths"]:
             path = self.workspace / value
             if path.resolve() != path or (not planning and not path.is_dir()):
                 raise ValueError(f"Validation writable path must be an existing directory without symlink aliases: {path}")
             if not planning:
-                materialize_hardlinks(path)
+                materialize_hardlinks(path, deadline)
             writable.append(path)
         extra = [HARNESS_ROOT / "agent_harness", HARNESS_ROOT / "configs/validation"]
         for arg in spec.command:
@@ -692,7 +709,7 @@ p.unlink(); link.unlink()
         return prefix + spec.command, child_env
 
     def holdout_launch(self, frozen, visible_build, build, output, observer, document, scratch, worker,
-                       *, readonly_build=False):
+                       *, readonly_build=False, role="holdout"):
         """Fresh home and readonly frozen source; no reference-output mount.
 
         Only this controller constructs these four explicit execution mounts.
@@ -713,7 +730,7 @@ p.unlink(); link.unlink()
             "--bind", str(output), "/run/holdout-output",
             "--ro-bind", str(observer), "/run/holdout-observer.so",
             "--ro-bind", str(document), "/run/holdout-input.json"]
-        self._remember_policy(prefix, "holdout_run" if readonly_build else "holdout_build")
+        self._remember_policy(prefix, role + ("_run" if readonly_build else "_build"))
         # Provider credentials, shell startup hooks, and coding-time settings
         # have no role in a benchmark execution environment.
         env = peer.child_environment({"PATH": "/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",

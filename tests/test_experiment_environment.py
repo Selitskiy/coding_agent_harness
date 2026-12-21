@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_harness.experiment_environment import ExperimentEnvironment, resolve_environment
+from agent_harness import runner
 from agent_harness.runner import execute
 from agent_harness.transcripts import preserve_transcript
 from agent_harness.cli import main, render_result
@@ -88,6 +89,157 @@ class ExperimentEnvironmentTests(unittest.TestCase):
         self.assertIn("--unshare-user", result["validation"]["argv_redacted"])
         self.assertEqual(result["validation"]["experiment_environment"]["preflight"]["status"], "not_run")
         self.assertEqual(set(self.root.rglob("*")), before)
+
+    def protected_inputs(self):
+        trusted = self.root / "trusted"
+        trusted.mkdir()
+        names = ["DSID_DB.txt", "InputSamplesList.txt"]
+        for name in names:
+            (trusted / name).write_text("trusted " + name)
+        (trusted / "unlisted").write_text("not selected")
+        self.exp["protected_input_files"] = {
+            "project/data": {"source_dir": "./trusted", "files": names, "read_only": True}}
+        return trusted
+
+    def test_protected_input_plan_is_readonly_and_dry_run_is_side_effect_free(self):
+        self.protected_inputs()
+        before = set(self.root.rglob("*"))
+        result = execute(self.config, self.exp, self.root, dry_run=True)
+        self.assertEqual(result["protected_input_files"]["status"], "planned")
+        self.assertNotIn("protected_input_integrity", result)
+        mounts = result["experiment_environment"]["policies"]["agent"]["mounts"]
+        self.assertIn({"source": str(self.workspace / "project/data"), "destination": str(self.workspace / "project/data"),
+                       "access": "readonly"}, mounts)
+        self.assertEqual(set(self.root.rglob("*")), before)
+
+    def test_protected_input_copies_survive_agent_and_continuation_and_reset(self):
+        trusted = self.protected_inputs()
+        archive = self.root / "initial.tar"
+        with tarfile.open(archive, "w") as output:
+            output.add(self.prompt, arcname="project/seed")
+        self.exp.update(initial_project_tarball=str(archive), sandbox_dir=str(self.workspace),
+                        max_continue_loops=1, continue_prompt_file=str(self.prompt))
+        checker = self.root / "checker.py"
+        checker.write_text("""from pathlib import Path
+assert Path("project/data/DSID_DB.txt").read_text() == "trusted DSID_DB.txt"
+raise SystemExit(0 if Path("project/attempts").read_text() == "xx" else 1)
+""")
+        self.exp["validation"] = {"command": ["/usr/bin/python3", "-I", str(checker)]}
+        self.agent.write_text("""import pathlib, subprocess
+data = pathlib.Path('project/data')
+assert not (data/'unlisted').exists()
+for name in ('DSID_DB.txt', 'InputSamplesList.txt'):
+    path = data/name
+    assert not path.is_symlink() and path.read_text() == 'trusted ' + name
+    assert subprocess.run(['ln', '-sf', '/tmp/replacement', str(path)]).returncode != 0
+    for change in (lambda: path.chmod(0o600), lambda: path.write_text('bad'),
+                   path.unlink, lambda: (data/'extra').touch(), lambda: data.rename('moved')):
+        try: change()
+        except OSError: pass
+        else: raise AssertionError('protected input was writable')
+with pathlib.Path('project/attempts').open('a') as stream: stream.write('x')
+""")
+        for _ in range(2):
+            result = self.run_experiment()
+            self.assert_completed(result)
+            self.assertEqual(result["task_status"], "passed")
+            self.assertEqual(result["continue_loops"], 1)
+            self.assertEqual(result["metrics"]["files_created"], 1)
+            for attempt in result["attempts"]:
+                self.assertEqual(attempt["protected_input_integrity"]["status"], "passed")
+            saved = json.loads((Path(result["run_dir"]) / "metadata.json").read_text())
+            self.assertEqual(saved["protected_input_files"]["status"], "prepared")
+            hashes = saved["protected_input_files"]["directories"]["project/data"]["sha256"]
+            self.assertEqual(set(hashes), {"DSID_DB.txt", "InputSamplesList.txt"})
+            for name in hashes:
+                copy = self.workspace / "project/data" / name
+                self.assertFalse(copy.samefile(trusted / name))
+                self.assertEqual(copy.stat().st_nlink, 1)
+                self.assertEqual(copy.read_bytes(), (trusted / name).read_bytes())
+
+    def test_protected_input_policy_rejects_unsafe_paths_or_unenforced_mounts(self):
+        self.protected_inputs()
+        spec = self.exp["protected_input_files"]["project/data"]
+        for config in ([], {"../data": spec}, {"/data": spec}, {".": spec},
+                       {"data": dict(spec, files=[])}, {"data": dict(spec, files=["sub/file"])},
+                       {"data": dict(spec, files=["x", "x"])}, {"data": dict(spec, files=[".."])},
+                       {"data": dict(spec, source_dir=str(self.workspace))},
+                       {"data": dict(spec, read_only=False)}, {"data": dict(spec, typo=True)},
+                       {"data": spec, "data/nested": spec}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                execute(self.config, dict(self.exp, protected_input_files=config), self.root, dry_run=True)
+        for path in ("project", "project/data", "project/data/writable"):
+            self.exp["experiment_environment"] = {"validation_writable_paths": [path]}
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "overlaps"):
+                self.run_experiment()
+        self.exp["experiment_environment"] = {"mode": "legacy"}
+        with self.assertRaisesRegex(ValueError, "strict"):
+            self.run_experiment()
+
+    def test_untrusted_inputs_fail_before_sandbox_cleanup(self):
+        trusted = self.protected_inputs()
+        keep = self.workspace / "keep"
+        keep.write_text("original")
+        archive = self.root / "initial.tar"
+        with tarfile.open(archive, "w") as output:
+            output.add(self.prompt, arcname="project/seed")
+        self.exp.update(initial_project_tarball=str(archive), sandbox_dir=str(self.workspace))
+        db = trusted / "DSID_DB.txt"
+        for case in ("missing", "symlink", "hardlink", "blocked"):
+            db.unlink(missing_ok=True)
+            if case == "symlink":
+                db.symlink_to(self.prompt)
+            if case == "hardlink":
+                os.link(self.prompt, db)
+            if case == "blocked":
+                db.write_text("blocked")
+                self.exp["blocked_paths"] = [str(trusted)]
+            with self.subTest(case=case), patch.object(runner, "_execute_with_retries") as agent:
+                result = self.run_experiment()
+                agent.assert_not_called()
+                self.assertEqual(result["status"], "launch_error")
+                self.assertEqual(result["protected_input_files"]["status"], "not_prepared")
+                self.assertEqual(keep.read_text(), "original")
+
+    def test_protected_inputs_never_follow_existing_workspace_links(self):
+        self.protected_inputs()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.workspace / "project").symlink_to(outside, target_is_directory=True)
+        result = self.run_experiment()
+        self.assertEqual(result["status"], "launch_error")
+        self.assertIn("symlink", result["launch_error"])
+        self.assertFalse((outside / "data").exists())
+        (self.workspace / "project").unlink()
+        data = self.workspace / "project/data"
+        data.mkdir(parents=True)
+        (data / "DSID_DB.txt").symlink_to(self.prompt)
+        result = self.run_experiment()
+        self.assert_completed(result)
+        self.assertFalse((data / "DSID_DB.txt").is_symlink())
+        self.assertEqual(self.prompt.read_text(), "fixture prompt")
+
+    def test_input_drift_blocks_validation_and_continuations(self):
+        trusted = self.protected_inputs()
+        self.exp.update(validation={"command": ["/bin/true"]}, max_continue_loops=2,
+                        continue_prompt_file=str(self.prompt))
+        launch = runner._execute_once
+
+        def simulate_change(*args, **kwargs):
+            result = launch(*args, **kwargs)
+            (trusted / "DSID_DB.txt").write_text("changed outside the namespace")
+            return result
+
+        with patch.object(runner, "_execute_once", side_effect=simulate_change), \
+             patch.object(runner, "run_validation") as validate:
+            result = self.run_experiment()
+        validate.assert_not_called()
+        self.assertEqual(result["continue_loops"], 0)
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["validation"]["status"], "not_run")
+        self.assertEqual(result["protected_input_integrity"]["status"], "failed")
+        self.assertIn("DSID_DB.txt", result["protected_input_integrity"]["error"])
+        self.assertIn("protected input verification failed", render_result("fixture", result))
 
     def test_real_namespace_protects_absolute_paths_links_children_and_metadata(self):
         protected = self.root / "protected.txt"
@@ -364,10 +516,16 @@ print('{"type":"result","result":"done"}')
                     self.assertFalse(os.path.lexists(run / "agent-output/claude-debug.log"))
 
     def test_provider_retries_reuse_managed_home(self):
+        self.protected_inputs()
         self.config["agents"]["fixture"].update(kind="codex")
         self.exp["provider_retries"] = 1
         self.agent.write_text('''
 import json,pathlib,sys
+data = pathlib.Path("project/data/DSID_DB.txt")
+assert data.read_text() == "trusted DSID_DB.txt"
+try: data.unlink()
+except OSError: pass
+else: raise AssertionError("input writable on provider attempt")
 p=pathlib.Path.home()/'counter'
 n=int(p.read_text())+1 if p.exists() else 1
 p.write_text(str(n))
@@ -381,6 +539,8 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
             result = self.run_experiment()
         self.assert_completed(result)
         self.assertEqual(result["provider_retry_count"], 1)
+        self.assertEqual([a["protected_input_integrity"]["status"] for a in result["provider_attempts"]],
+                         ["passed", "passed"])
         self.assertEqual((Path(result["experiment_environment"]["managed_home"]) / "counter").read_text(), "2")
 
     def test_codex_mcp_launch_guard_runs_inside_strict_environment(self):

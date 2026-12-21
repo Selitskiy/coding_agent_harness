@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Any
 
 
+def _validate_process_cleanup(settings: dict, location: str) -> None:
+    modes = ("before_each_run", "startup_only", "disabled")
+    if "process_cleanup" in settings and settings["process_cleanup"] not in modes:
+        raise ValueError(f"{location} process_cleanup must be one of {', '.join(modes)}")
+
+
 def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
     config_path = Path(path).expanduser().resolve()
     config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -17,11 +23,16 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
         raise ValueError("Configuration requires a nonempty 'agents' map")
     if not isinstance(config.get("experiments"), list):
         raise ValueError("Configuration requires an 'experiments' list")
+    _validate_process_cleanup(config.get("defaults") or {}, "defaults")
     for exp in config["experiments"]:
         if not isinstance(exp, dict) or not all(k in exp for k in ("name", "agent", "prompt_file")):
             raise ValueError("Each experiment requires name, agent, and prompt_file")
         if exp["agent"] not in config["agents"]:
             raise ValueError(f"Unknown agent {exp['agent']!r} in {exp['name']!r}")
+        repeat = exp.get("repeat", 1)
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
+            raise ValueError(f"Experiment {exp['name']!r}: repeat must be a positive integer")
+        _validate_process_cleanup(exp, f"Experiment {exp['name']!r}")
     return config, config_path.parent
 
 

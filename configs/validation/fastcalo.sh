@@ -177,9 +177,11 @@ run_mode() (
         runtime_flags=(-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared -DCUDA_USE_STATIC_CUDA_RUNTIME=OFF)
     fi
     "$cmake" -S "$source_dir" -B "$build_dir" "-DENABLE_GPU=$gpu" "-DENABLE_OMPGPU=$omp" \
+        -DRNDGEN_CPU=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
         "-DROOTSYS:STRING=$root_prefix" -UROOT_DIR "${runtime_flags[@]}"
     [[ ${gpu^^} == "$(cache_value ENABLE_GPU "$cache" | tr '[:lower:]' '[:upper:]')" ]] || fail "build_$mode did not enable the requested GPU backend"
     [[ ${omp^^} == "$(cache_value ENABLE_OMPGPU "$cache" | tr '[:lower:]' '[:upper:]')" ]] || fail "build_$mode did not select the requested OpenMP backend"
+    [[ $(lookup_cache RNDGEN_CPU "$cache" | tr '[:lower:]' '[:upper:]') == OFF ]] || fail "build_$mode requires RNDGEN_CPU=OFF"
     stage=build
     "$cmake" --build "$build_dir" --parallel "$jobs" --target runTFCSSimulation
     stage=observer_build
@@ -209,13 +211,15 @@ run_mode() (
     local token capture=$runtime_logs/$mode-cells.jsonl
     token=$("$python_command" -I -c 'import secrets; print(secrets.token_hex(16))')
     # Only the simulation preloads the observer; timeout/tee/helper processes do not.
+    export FASTCALO_CUDA_RUNTIME=${FASTCALO_CUDA_RUNTIME:-/usr/local/cuda/lib64/libcudart.so}
+    export FASTCALO_OMP_RUNTIME=${FASTCALO_OMP_RUNTIME:-$(dirname -- "$(dirname -- "$cxx")")/lib/libomptarget.so}
     local -a statuses
     trap - EXIT
     set +e
     "$timeout_command" --foreground --kill-after=5s "$run_timeout" "$env_command" \
         "LD_PRELOAD=$probe" "FASTCALO_CAPTURE_PATH=$capture" \
         "FASTCALO_CAPTURE_TOKEN=$token" "FASTCALO_CAPTURE_BACKEND=$mode" "FASTCALO_CAPTURE_CALLS=$calls" "$binary" \
-        --nEvents 1 --seed 42 --debug 1 --pdgId 11 --energy 65536 --etaMin 0.2 \
+        --nEvents 1 --seed 42 --debug 1 --pdgId 11 --energy 65536 --etaMin 0.2 --output= \
         2>&1 | tee "$runtime_logs/$mode.log"
     statuses=("${PIPESTATUS[@]}")
     set -e
@@ -242,6 +246,6 @@ else
 fi
 set -e
 "$python_command" -I "$checker" summarize --directory "$runtime_logs" --report "$summary_file" \
-    --cuda-exit "$cuda_status" --omp-exit "$omp_status" --calls "$calls"
+    --cuda-exit "$cuda_status" --omp-exit "$omp_status" --calls "$calls" --project-dir "$project_dir"
 printf '\nFastCalo validation passed: CUDA and mandatory OpenMP simulations completed.\n'
 printf 'Both backends matched public call(s) %s with absolute energy tolerance 0.01.\n' "$calls"

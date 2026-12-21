@@ -58,6 +58,35 @@ class CliConfigurationTests(unittest.TestCase):
         prefix = "  " + label + ": "
         return [json.loads(line[len(prefix):]) for line in text.splitlines() if line.startswith(prefix)]
 
+    def test_experiment_repeat_counts_and_cli_override(self):
+        config = self.config("generic", {"kind": "generic", "command": "unused-agent"})
+        task = config["experiments"][0]
+        config["experiments"] = [dict(task, name="first", repeat=2), task,
+                                 dict(task, name="last", repeat=3)]
+        self.save(config)
+        for flags, expected in [
+            ([], ["first", "first", "task", "last", "last", "last"]),
+            (["--only", "last"], ["last", "last", "last"]),
+            (["--repeat", "1"], ["first", "task", "last"]),
+        ]:
+            with self.subTest(flags=flags), patch("agent_harness.cli.execute", return_value={}) as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = main(["--config", str(self.path), "--dry-run", *flags])
+                self.assertEqual(status, 0)
+                self.assertEqual([call.args[1]["name"] for call in run.call_args_list], expected)
+
+    def test_invalid_experiment_repeat_rejected_before_startup_cleanup(self):
+        config = self.config("generic", {"kind": "generic", "command": "unused-agent"})
+        for value in (0, -1, True, False, 1.5, "2", None):
+            config["experiments"][0]["repeat"] = value
+            self.save(config)
+            error = io.StringIO()
+            with self.subTest(value=value), patch("agent_harness.cli.ProcessRun") as processes, \
+                    contextlib.redirect_stderr(error):
+                self.assertEqual(main(["--config", str(self.path)]), 2)
+                processes.assert_not_called()
+                self.assertIn("Experiment 'task': repeat must be a positive integer", error.getvalue())
+
     def test_agent_profiles_are_visible_before_execution_and_in_final_output(self):
         profiles = [
             ("claude", {"kind": "claude", "default_model": "GLM-5.3-Flash",
@@ -84,7 +113,7 @@ class CliConfigurationTests(unittest.TestCase):
                 self.save(self.config(profile, agent))
                 output = _FlushedOutput()
 
-                def execute(config, experiment, base, *, dry_run, skip_sandbox_cleanup=False):
+                def execute(config, experiment, base, *, dry_run, skip_sandbox_cleanup=False, on_continuation=None):
                     self.assertFalse(skip_sandbox_cleanup)
                     text = output.getvalue()
                     self.assertIn("task: starting", text)

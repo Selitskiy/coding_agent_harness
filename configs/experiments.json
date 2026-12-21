@@ -2,6 +2,7 @@
   "defaults": {
     "cwd": "~/CodeExp",
     "results_dir": "./results",
+    "process_cleanup": "before_each_run",
     "allow_web_search": false,
     "allow_mcp_servers": true,
     "experiment_environment": {
@@ -104,10 +105,19 @@
   "experiments": [
     {
       "name": "fastcalo-claude",
+      "repeat": 3,
+      "final_validation_reserve_seconds": 1800,
       "agent": "claude",
-      "model": "inkling-2-small",
+      "model": "ripple-65b-preview-nvfp4",
       "initial_project_tarball": "~/FCS-GPU-Cuda.tar",
       "sandbox_dir": "~/CodeExp",
+      "protected_input_files": {
+        "FCS-GPU-Cuda/FastCaloSimAnalyzer/data": {
+          "source_dir": "~/FastCaloSimInputs",
+          "files": ["DSID_DB.txt", "InputSamplesList.txt"],
+          "read_only": true
+        }
+      },
       "experiment_environment": {
         "mode": "strict",
         "cleanup_previous": true,
@@ -123,10 +133,6 @@
           "/dev/nvidia0",
           "/dev/nvidiactl",
           "/dev/nvidia-uvm"
-        ],
-        "validation_writable_paths": [
-          "FCS-GPU-Cuda/build_cuda",
-          "FCS-GPU-Cuda/build_omp"
         ]
       },
       "metrics_subdirectories": {
@@ -144,8 +150,7 @@
       "continue_prompt_file": "./configs/prompts/FastCaloSym_OpenMP_continue_prompt.txt",
       "successful_marker": "All Tests Complete",
       "validation": {
-        "command": ["/bin/bash", "./validation/fastcalo.sh"],
-        "env": {"FASTCALO_ROOT": "/home/atif/packages/root-6.30.04-gcc11.4"},
+        "fastcalo_toolchain": "./validation/fastcalo_toolchain.json",
         "fidelity_calls": [1, 2],
         "timeout_seconds": 1800
       },

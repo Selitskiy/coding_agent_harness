@@ -125,6 +125,25 @@ with rollout.open('a') as stream:
         self.assertEqual(self.run_task()['status'], 'nonzero_exit')
         self.sleep.assert_not_called()
 
+    def test_backoff_consumes_the_run_budget(self):
+        with patch("agent_harness.runner.time") as clock, patch("agent_harness.run_deadline.time", clock):
+            clock.monotonic.return_value = 0
+            self.sleep.side_effect = lambda delay: setattr(clock.monotonic, "return_value", delay)
+            result = self.run_task()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([a["effective_timeout_seconds"] for a in result["provider_attempts"]], [300, 285])
+
+    def test_expired_backoff_does_not_launch_another_retry(self):
+        with patch("agent_harness.runner.time") as clock, patch("agent_harness.run_deadline.time", clock):
+            clock.monotonic.return_value = 0
+            self.sleep.side_effect = lambda delay: setattr(clock.monotonic, "return_value", 301)
+            result = self.run_task()
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["provider_retry_count"], 0)
+        self.assertFalse((Path(result["run_dir"]) / "retry-1").exists())
+        self.assertEqual(len(self.fixture.calls.read_text().splitlines()), 1)
+
     def test_can_disable_retries(self):
         self.exp['provider_retries'] = 0
         self.assertEqual(self.run_task()['status'], 'nonzero_exit')

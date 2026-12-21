@@ -218,8 +218,10 @@ time.sleep(0.05)
         self.assertEqual(result["task_status"], "failed")
         self.assertEqual(result["exit_code"], -signal.SIGTERM)
         self.assertNotIn("opencode_background_wait", result)
-        self.assertEqual(result["validation"]["status"], "failed")
-        self.assertEqual(result["validation"]["trigger"], "after_agent_timeout")
+        self.assertEqual(result["timeout_scope"], "run")
+        self.assertEqual(result["validation"]["status"], "not_run")
+        self.assertEqual(result["validation"]["reason"], result["timeout_reason"])
+        self.assertNotIn("trigger", result["validation"])
 
     def test_marker_alone_cannot_recover_a_background_timeout(self):
         self.exp.pop("validation")

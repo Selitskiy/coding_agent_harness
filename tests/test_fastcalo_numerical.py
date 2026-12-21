@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from agent_harness.fastcalo_validation import check_capture, summarize
+from agent_harness.fastcalo_validation import check_capture, read_capture, summarize
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +26,8 @@ class FastCaloNumericalTests(unittest.TestCase):
         self.records = [
             {"type": "capture_start", "schema_version": 1, "backend": "omp", "token": self.token, "pid": 1},
             {"type": "cells", "call_index": 0, "calo_sample": 1, "pdg_id": 11, "nhits": 1220,
-             "count": 46, "cells": json.loads(REFERENCE.read_text())["cells"]},
+             "device_copy": True, "target_submits": 1, "target_devices": [0],
+             "offload_evidence": "llvm-target-kernel-v18", "count": 46, "cells": json.loads(REFERENCE.read_text())["cells"]},
             {"type": "capture_end", "token": self.token, "calls": 1, "returned_calls": 1},
         ]
 
@@ -99,6 +100,26 @@ class FastCaloNumericalTests(unittest.TestCase):
         self.capture.write_text('{"type":"capture_start","type":"cells"}\n')
         self.assertEqual(check_capture(REFERENCE, self.capture, "omp", self.token)["status"], "failed")
 
+    def test_shutdown_after_complete_map_is_diagnostic_only(self):
+        (self.root / "omp.log").write_text("TFile::Close\nTROOT::EndOfProcessCleanups")
+        result = self.check(self.records[:-1], process_exit=139)
+        self.assertEqual(result["failure_stage"], "root_shutdown")
+        self.assertEqual(result["execution_status"], "failed")
+        self.assertEqual(result["capture_status"], "incomplete")
+        self.assertEqual(result["numerical_status"], "passed")
+        self.assertEqual(result["matched_cell_ids"], 46)
+        self.assertEqual(result["status"], "failed")
+        with self.assertRaises(ValueError):
+            read_capture(self.capture.read_bytes(), "omp", self.token)
+        for change in ({"target_submits": 0}, {"target_devices": []}, {"target_devices": [True]},
+                       {"offload_evidence": "cuda-launch-kernel"}, {"device_copy": False}):
+            records = deepcopy(self.records)
+            records[1].update(change)
+            result = self.check(records)
+            self.assertEqual(result["numerical_status"], "passed")
+            self.assertEqual(result["offload_status"], "unverified")
+            self.assertEqual(result["status"], "failed")
+
     def test_failed_process_or_log_capture_never_pass(self):
         self.assertEqual(self.check(process_exit=7)["status"], "failed")
         self.assertEqual(self.check(process_exit=124)["status"], "failed")
@@ -139,6 +160,12 @@ namespace CaloGpuGeneral { void simulate_hits(float, int, Chain0_Args&); }
 extern "C" int cudaMemcpy(void* d,const void* s,size_t n,int) { std::memcpy(d,s,n); return 0; }
 extern "C" int cudaMemcpyAsync(void* d,const void* s,size_t n,int,void*) { std::memcpy(d,s,n); return 0; }
 extern "C" int cudaStreamSynchronize(void*) { return 0; }
+struct Dimensions { unsigned x,y,z; };
+extern "C" int cudaLaunchKernel(const void*,Dimensions,Dimensions,void**,size_t,void*) { return 0; }
+extern "C" int cudaGetDevice(int* d) { *d=0; return 0; }
+extern "C" int cudaGetDeviceCount(int* d) { *d=1; return 0; }
+extern "C" int __tgt_target_kernel(void*,long,int,int,void*,void*) { return 0; }
+extern "C" int omp_get_num_devices() { return 1; }
 extern "C" int omp_get_initial_device() { return -1; }
 extern "C" int omp_target_memcpy(void* d,const void* s,size_t n,size_t a,size_t b,int,int) {
   std::memcpy(static_cast<char*>(d)+a,static_cast<const char*>(s)+b,n); return 0;
@@ -157,6 +184,10 @@ void simulate_hits(float,int,Chain0_Args& args) {
   static Cell_E host_cells[100];
   args.hitcells_ct=&count;
   args.hitcells_E_h=host_cells;
+  if (std::strcmp(action,"host")!=0) {
+    if (std::strcmp(std::getenv("MODE"),"omp")==0) __tgt_target_kernel(nullptr,0,1,1,nullptr,nullptr);
+    else cudaLaunchKernel(nullptr,{1,1,1},{1,1,1},nullptr,0,nullptr);
+  }
   if (std::strcmp(std::getenv("MODE"),"omp")==0) {
     Cell_E intermediate[100];
     omp_target_memcpy(&host_count,&count,sizeof(int),0,0,-1,0);
@@ -203,6 +234,8 @@ int main() {
         token = secrets.token_hex(16)
         path = self.root / (token + ".jsonl")
         env = {**os.environ, "MODE": mode, "ACTION": action, "LD_PRELOAD": str(self.root / "probe.so"),
+               "FASTCALO_CUDA_RUNTIME": str(self.root / "libbackend.so"),
+               "FASTCALO_OMP_RUNTIME": str(self.root / "libbackend.so"),
                "FASTCALO_CAPTURE_PATH": str(path), "FASTCALO_CAPTURE_TOKEN": token, "FASTCALO_CAPTURE_BACKEND": mode}
         process = subprocess.run([str(self.root / "simulation")], env=env, capture_output=True, text=True, timeout=5)
         return check_capture(REFERENCE, path, mode, token, process.returncode), path
@@ -220,7 +253,7 @@ int main() {
 
     def test_success_markers_wrong_data_missing_calls_and_early_exit_fail(self):
         for mode in ("cuda", "omp"):
-            for action in ("seven", "bad", "duplicate", "nan", "none", "early", "exit", "nonzero"):
+            for action in ("host", "seven", "bad", "duplicate", "nan", "none", "early", "exit", "nonzero"):
                 with self.subTest(mode=mode, action=action):
                     result, _ = self.capture(mode, action)
                     self.assertEqual(result["status"], "failed", result)

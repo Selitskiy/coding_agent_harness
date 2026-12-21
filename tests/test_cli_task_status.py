@@ -204,6 +204,18 @@ class CliTaskStatusTests(unittest.TestCase):
         self.assertIn("  Task status: FAILURE (interrupted)", output)
         self.assertNotIn("Task status: SUCCESS", output)
 
+    def test_timeout_cleanup_failure_stops_repetitions_after_saving_report(self):
+        result = self.result("timeout", timeout_seconds=5, timeout_scope="run",
+                             timeout_reason="Total clean run time budget exhausted",
+                             max_continue_loops=3, continue_loops=1, process_cleanup={"status": "failed"})
+        errors = io.StringIO()
+        with patch("agent_harness.cli.execute", return_value=result) as run, \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            self.assertEqual(main(["--config", str(self.config), "--repeat", "2"]), 2)
+        run.assert_called_once()
+        self.assertIn("Timed-out process cleanup failed", errors.getvalue())
+        self.assertTrue(Path(result["run_dir"], "terminal_summary.txt").exists())
+
     def test_dry_run_remains_json_without_task_status_line(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

@@ -361,7 +361,7 @@ print(json.dumps({'type':'result','session_id':sid,
 
         def wait(process, *args, **kwargs):
             nonlocal interrupted
-            if not interrupted and kwargs.get("timeout") == 5:
+            if not interrupted and str(self.root / "agent.py") in process.args:
                 interrupted = True
                 (self.project / "partial.py").write_text("partial\n")
                 raise KeyboardInterrupt()

@@ -15,9 +15,12 @@ from uuid import uuid4
 
 from .config import deep_merge, resolve_agent
 from .fidelity import call_numbers, fidelity_results
+from .fastcalo_sources import project_root, source_entries
+from .fastcalo_validation import execution_stage
 from .experiment_environment import ExperimentEnvironment, _copy_files, _managed_path, _private_directory, _write_json
 from .holdout_numerical import MAX_CAPTURE, compare_all, read_all
 from .processes import _linux_process, _matches, track_process
+from .run_deadline import RUN_TIMEOUT_REASON, RunDeadline, RunTimeout
 from .validation import _stop_process_group
 
 
@@ -27,7 +30,7 @@ WORKER = ROOT / "configs/validation/fastcalo_holdout_worker.py"
 OBSERVER = ROOT / "configs/validation/fastcalo_holdout_capture.cxx"
 
 
-def digest_file(path):
+def digest_file(path, *, check=None):
     path = Path(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     digest = hashlib.sha256()
@@ -36,6 +39,8 @@ def digest_file(path):
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Benchmark input is not a regular file")
         while chunk := stream.read(1024 * 1024):
+            if check:
+                check()
             digest.update(chunk)
         after = os.fstat(stream.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
@@ -55,43 +60,29 @@ def capture_bytes(path):
         return raw
 
 
-def source_files(root, destination=None):
+def source_files(root, destination=None, *, check=None):
     """Freeze all project inputs, excluding generated build trees and VCS state."""
     root = Path(root)
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError(f"Benchmark project root must be a real directory: {str(root)!r}")
-    rows, total = [], 0
-    def error(exc):
-        raise exc
-    for directory, dirs, files in os.walk(root, followlinks=False, onerror=error):
-        dirs[:] = sorted(n for n in dirs if n not in {".git", "__pycache__", "build", "_build", ".agent-harness"}
-                         and not n.startswith(("build_", "build-")))
-        for name in dirs:
-            path = Path(directory) / name
-            if path.is_symlink():
-                relative = path.relative_to(root).as_posix()
+    rows = []
+    for relative, size, problem in source_entries(root):
+        if check:
+            check()
+        if problem:
+            if problem == "directory symlink":
                 raise ValueError(f"Benchmark source directories must not contain symlinks: {relative!r}")
-        for name in sorted(files):
-            path = Path(directory) / name
-            relative = path.relative_to(root).as_posix()
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                kind = "symlink" if stat.S_ISLNK(info.st_mode) else "non-regular file"
-                raise ValueError(f"Benchmark sources require independent regular files: {relative!r} ({kind})")
-            total += info.st_size
-            if total > 256 * 1024 * 1024 or len(rows) >= 20000:
-                raise ValueError(f"Benchmark source snapshot exceeds its size limit at {relative!r}")
-            digest = digest_file(path)
-            if destination is not None:
-                target = Path(destination) / relative
-                _copy_files(path, target)
-                if digest_file(target) != digest:
-                    raise ValueError(f"Benchmark source changed during freezing: {relative!r}")
-            rows.append({"path": relative, "size": info.st_size, "sha256": digest})
+            raise ValueError(f"Benchmark sources require independent regular files: {relative!r} ({problem})")
+        path = root / relative
+        digest = digest_file(path, check=check)
+        if destination is not None:
+            target = Path(destination) / relative
+            _copy_files(path, target)
+            if digest_file(target, check=check) != digest:
+                raise ValueError(f"Benchmark source changed during freezing: {relative!r}")
+        rows.append({"path": relative, "size": size, "sha256": digest})
     return rows
 
 
-def data_files(root):
+def data_files(root, *, check=None):
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Benchmark data directory is unavailable")
@@ -99,6 +90,8 @@ def data_files(root):
     def error(exc):
         raise exc
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=error):
+        if check:
+            check()
         dirs[:] = sorted(n for n in dirs if n not in {".git", "__pycache__"})
         for name in list(dirs):
             path = Path(directory) / name
@@ -115,9 +108,9 @@ def data_files(root):
                 if not target.is_relative_to(root):
                     raise ValueError("Benchmark data alias escapes the input dataset")
                 rows.append({"path": path.relative_to(root).as_posix(), "symlink": target.relative_to(root).as_posix(),
-                             "sha256": digest_file(target)})
+                             "sha256": digest_file(target, check=check)})
             else:
-                rows.append({"path": path.relative_to(root).as_posix(), "sha256": digest_file(path)})
+                rows.append({"path": path.relative_to(root).as_posix(), "sha256": digest_file(path, check=check)})
     if not rows:
         raise ValueError("Benchmark input dataset is empty")
     return sorted(rows, key=lambda row: row['path'])
@@ -182,7 +175,7 @@ OBSERVER_FIELDS = {"observer_file", "observer_sha256", "observer_source_sha256",
                    "device_probe_file", "device_probe_sha256"}
 
 
-def load_suite(suite, *, current_observer=True):
+def load_suite(suite, *, current_observer=True, check=None):
     """Verify the frozen case and optionally select its revalidated observer."""
     for path in (PRIVATE_ROOT.parent, PRIVATE_ROOT, suite):
         info = path.lstat()
@@ -233,14 +226,16 @@ def load_suite(suite, *, current_observer=True):
     if manifest.get("stability_runs") != 3 or not (ompt or runtime):
         raise ValueError("Private suite lacks validated reference repeatability or OpenMP device evidence")
     from .holdout_prepare import check_cuda
+    if check:
+        check()
     if check_cuda() != manifest["gpu_identity"]:
         raise ValueError("CUDA device/driver differs from the reference preparation environment")
     if manifest.get("worker_sha256") != digest_file(WORKER):
         raise ValueError("Benchmark producer changed; prepare a new private suite")
-    if data_files(manifest["data_directory"]) != manifest["data_files"]:
+    if data_files(manifest["data_directory"], check=check) != manifest["data_files"]:
         raise ValueError("Benchmark input dataset differs from the frozen reference")
     for name, digest in manifest["toolchain_sha256"].items():
-        if digest_file(Path(manifest["toolchain"][name]).resolve()) != digest:
+        if digest_file(Path(manifest["toolchain"][name]).resolve(), check=check) != digest:
             raise ValueError("Benchmark toolchain differs from the reference build")
     return manifest, expected, manifest_sha, revision_sha
 
@@ -264,20 +259,35 @@ class HoldoutValidation:
                 "case_count": 1, "events_per_case": 1, "agent_feedback": "none",
                 "stage": "after_final_attempt", "maximum_absolute_error": None, "coverage": "unavailable"}
 
-    def preflight(self):
+    def preflight(self, *, deadline: RunDeadline | None = None):
         if not self.environment.settings["gpu_devices"]:
             raise ValueError("Private benchmark requires explicit GPU devices in the strict environment")
-        self.manifest, self.expected, self.manifest_sha, self.revision_sha = load_suite(self.suite)
+        self.manifest, self.expected, self.manifest_sha, self.revision_sha = load_suite(
+            self.suite, check=deadline.check if deadline else None)
         if max(self.fidelity_calls) > len(read_all(self.expected, "cuda")):
             raise ValueError("The frozen suite lacks a selected private fidelity call")
 
-    def run(self, run_dir):
+    def run(self, run_dir, *, deadline: RunDeadline | None = None, candidate_sha256=None):
         result = {**self.planned(), "status": "failed", "errors": [], "exit_code": None,
                   "execution_started": False}
         phase = "preparation"
         started = time.monotonic()
+        limit = self.settings["timeout_seconds"]
+        run_limited = deadline is not None and deadline.expires_at <= started + limit
+        expires = deadline.expires_at if run_limited else started + limit
+        result.update(timeout_seconds=limit, effective_timeout_seconds=max(0.0, expires - started))
+
+        def remaining():
+            seconds = expires - time.monotonic()
+            if seconds <= 0:
+                if run_limited:
+                    raise RunTimeout()
+                raise TimeoutError(f"Private benchmark timed out after {limit} seconds")
+            return seconds
+
         directory = Path(run_dir) / "validation/holdout"
         try:
+            remaining()
             if self.manifest is None or digest_file(self.suite / "manifest.json") != self.manifest_sha:
                 raise ValueError("Private suite was not prepared or changed after preflight")
             case = self.manifest["cases"][0]
@@ -294,18 +304,20 @@ class HoldoutValidation:
                     raise ValueError("Experiment processes must stop before private evaluation")
             directory.mkdir(mode=0o700, parents=True)
             phase = "source_freeze"
-            project = self.workspace / "FCS-GPU-Cuda"
-            if not project.is_dir():
-                project = self.workspace
+            remaining()
+            project = project_root(self.workspace)
             frozen = directory / "source"
             frozen_project = frozen / project.relative_to(self.workspace)
             frozen_project.mkdir(mode=0o700, parents=True)
-            rows = source_files(project, frozen_project)
-            if rows != source_files(project):
+            rows = source_files(project, frozen_project, check=remaining)
+            if rows != source_files(project, check=remaining):
                 raise ValueError("Submission changed during freezing")
+            if candidate_sha256 is not None and tree_digest(rows) != candidate_sha256:
+                raise ValueError("Submission changed since public validation")
             _write_json(directory / "source-manifest.json", {"schema_version": 1, "files": rows,
                         "tree_sha256": tree_digest(rows)})
             phase = "build"
+            remaining()
             # A mountpoint must exist before its readonly parent is mounted.
             (frozen_project / "build_holdout").mkdir(mode=0o700)
             build, output = directory / "build", directory / "observed"
@@ -324,26 +336,38 @@ class HoldoutValidation:
             _write_json(document, config)
             build_output = directory / "build-output"
             build_output.mkdir(mode=0o700)
-            deadline = time.monotonic() + self.settings["timeout_seconds"]
             def execute(command, env, label):
                 with (directory / f"{label}-stdout.txt").open("wb") as out, (directory / f"{label}-stderr.txt").open("wb") as err:
+                    remaining()
                     proc = subprocess.Popen(command, cwd=self.workspace, env=env, stdin=subprocess.DEVNULL,
                                             stdout=out, stderr=err, start_new_session=True, close_fds=True)
                     try:
                         if label == "run":
                             result["execution_started"] = True
                         track_process(proc); self.environment.track(proc)
-                        return proc.wait(timeout=max(0.01, deadline - time.monotonic()))
+                        return proc.wait(timeout=remaining())
+                    except subprocess.TimeoutExpired:
+                        if run_limited:
+                            raise RunTimeout() from None
+                        raise TimeoutError(f"Private benchmark timed out after {limit} seconds") from None
                     finally:
-                        _stop_process_group(proc)
+                        try:
+                            _stop_process_group(proc)
+                        except OSError:
+                            result["process_cleanup"] = {"status": "failed"}
+                            raise
+                        else:
+                            result["process_cleanup"] = {"status": "completed"}
             # The build document contains no event index, seed, nonce or targets.
             command, env = self.environment.holdout_launch(frozen, visible_build, build, build_output, observer,
                                                            document, scratch, WORKER)
             if execute(command, env, "build") != 0:
                 raise ValueError("Submitted build failed; see the final private build logs")
+            remaining()
             artifacts = build_artifacts(build)
             _write_json(directory / "build-artifacts.json", {"files": artifacts, "tree_sha256": tree_digest(artifacts)})
             phase = "execution"
+            remaining()
             nonce = secrets.token_hex(16)
             config.update(action="run", configure=False, controls=self.manifest["cases"][0]["controls"],
                           observer="/run/holdout-observer.so", capture="/run/holdout-output/capture.jsonl", token=nonce)
@@ -351,23 +375,32 @@ class HoldoutValidation:
             command, env = self.environment.holdout_launch(frozen, visible_build, build, output, observer,
                                                            document, scratch, WORKER, readonly_build=True)
             result["exit_code"] = execute(command, env, "run")
+            remaining()
             if result["exit_code"] == 0:
                 phase = "capture"
+            else:
+                phase = execution_stage(directory / "run-stderr.txt", directory / "run-stdout.txt")
+            result["execution_status"] = "passed" if result["exit_code"] == 0 else "failed"
             _managed_path(output, output / "capture.jsonl")
             capture = output / "capture.jsonl"
             if capture.stat().st_size > MAX_CAPTURE:
                 raise ValueError("Oversized private observation")
             observed = capture_bytes(capture)
+            execution_failure = phase
             phase = "comparison"
+            remaining()
             comparison = compare_all(self.expected, observed, token=nonce,
-                                     process_exit=result["exit_code"], fidelity_calls=self.fidelity_calls)
+                                     process_exit=result["exit_code"], fidelity_calls=self.fidelity_calls,
+                                     execution_stage=execution_failure)
             phase = "integrity"
-            if rows != source_files(project) or rows != source_files(frozen_project):
+            remaining()
+            if rows != source_files(project, check=remaining) or rows != source_files(frozen_project, check=remaining):
                 raise ValueError("Submission changed during private evaluation")
             if artifacts != build_artifacts(build):
                 raise ValueError("Submitted binary or libraries changed during private evaluation")
-            if data_files(self.manifest["data_directory"]) != self.manifest["data_files"]:
+            if data_files(self.manifest["data_directory"], check=remaining) != self.manifest["data_files"]:
                 raise ValueError("Benchmark inputs changed during private evaluation")
+            remaining()
             _write_json(directory / "comparison.json", comparison)
             # Detailed differences stay in the controller's comparison file.
             result["calls"] = [{k: v for k, v in row.items()
@@ -375,7 +408,8 @@ class HoldoutValidation:
                                for row in comparison["calls"]]
             result.update({key: comparison[key] for key in ("status", "maximum_absolute_error", "absolute_tolerance",
                           "coverage", "expected_cells", "actual_cells", "expected_calls", "actual_calls",
-                          "matched_cells", "missing_cells", "unexpected_cells", "errors")})
+                          "matched_cells", "missing_cells", "unexpected_cells", "errors",
+                          "capture_status", "numerical_status", "execution_status", "offload_status")})
             result.update(reference_sha256=self.manifest["cases"][0]["capture_sha256"],
                           capture_sha256=digest_file(capture), source_tree_sha256=tree_digest(rows))
             result["binary_sha256"] = artifacts[0]["sha256"]
@@ -383,17 +417,28 @@ class HoldoutValidation:
             result.update(stdout_file=str(directory / "run-stdout.txt"), stderr_file=str(directory / "run-stderr.txt"),
                           comparison_file=str(directory / "comparison.json"))
             if result["exit_code"] != 0:
-                phase = "execution"
+                phase = execution_failure
+            elif comparison["capture_status"] != "complete":
+                phase = "capture"
+            elif comparison["offload_status"] != "verified":
+                phase = "offload"
             elif not result["calls"] or any("error" in row for row in result["calls"]):
                 phase = "capture"
             else:
                 phase = "comparison"
         except KeyboardInterrupt:
             result.update(status="interrupted", errors=["Private evaluation interrupted"])
+        except RunTimeout:
+            result.update(status="timeout", timeout_scope="run", reason=RUN_TIMEOUT_REASON,
+                          errors=[RUN_TIMEOUT_REASON])
+        except TimeoutError as exc:
+            result.update(status="timeout", reason=str(exc), errors=[str(exc)])
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             # Neither the exception nor this result is sent to another agent turn.
             result["status"] = "failed"
             result["errors"].append(f"{type(exc).__name__}: {exc}")
+            if run_limited and deadline.expired:
+                result.update(status="timeout", timeout_scope="run", reason=RUN_TIMEOUT_REASON)
         if result["status"] != "passed":
             result["failure_stage"] = phase
             # Source errors identify submitted paths. Keep private runtime

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -50,6 +51,22 @@ class NumericalTests(unittest.TestCase):
         self.assertEqual(report["maximum_absolute_error"], 0)
         self.assertEqual(report["coverage"], "complete")
 
+    def test_crash_preserves_complete_rows_but_never_qualifies(self):
+        incomplete = capture("omp")[:-1]
+        report = self.compare(incomplete, process_exit=139, execution_stage="root_shutdown")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["numerical_status"], "passed")
+        self.assertEqual(report["maximum_absolute_error"], 0)
+        for row in report["calls"]:
+            self.assertEqual(row["failure_stage"], "root_shutdown")
+            self.assertEqual(row["capture_status"], "incomplete")
+            self.assertEqual(row["status"], "failed")
+        self.assertEqual(self.compare(incomplete)["status"], "failed")
+        with self.assertRaises(ValueError):
+            read_all(raw(incomplete), "omp", TOKEN)
+        incomplete[0]["token"] = "c" * 32
+        self.assertIsNone(self.compare(incomplete)["maximum_absolute_error"])
+
     def test_error_in_second_call_is_not_missed(self):
         rows = capture("omp")
         rows[2]["cells"][0]["energy"] += .02
@@ -74,7 +91,9 @@ class NumericalTests(unittest.TestCase):
         rows[1]["target_submits"] = 0
         report = self.compare(rows)
         self.assertEqual([r["status"] for r in report["calls"]], ["failed", "passed"])
-        self.assertIsNone(report["calls"][0]["maximum_absolute_error"])
+        self.assertEqual(report["calls"][0]["maximum_absolute_error"], 0)
+        self.assertEqual(report["calls"][0]["numerical_status"], "passed")
+        self.assertEqual(report["calls"][0]["offload_status"], "unverified")
         rows = capture("omp")
         rows.pop(2)
         rows[-1].update(calls=1, returned_calls=1)
@@ -273,6 +292,220 @@ else:
     def run_experiment(self):
         return execute(self.config,self.exp,self.root)
 
+    def managed_public(self):
+        from agent_harness.fastcalo_managed import REFERENCES
+        archive = self.root / "clean.tar"
+        with tarfile.open(archive, "w") as stream:
+            stream.add(self.workspace / "source.cpp", arcname="source.cpp")
+        profile = self.root / "tools.json"
+        tools = {key: "/usr/bin/true" for key in ("cmake", "cc", "make", "nvcc", "omp_runtime", "cuda_runtime")}
+        compiler = self.root / "compiler"
+        compiler.write_text('#!/bin/sh\nwhile [ "$1" != "-o" ]; do shift; done\necho fixture > "$2"\n')
+        compiler.chmod(0o700)
+        for path in ("bin/thisroot.sh", "lib/libCore.so", "lib/libRIO.so", "lib/openblas.so"):
+            target = self.root / path
+            target.parent.mkdir(exist_ok=True)
+            target.write_text("fixture")
+        tools.update(cxx=str(compiler), root=str(self.root), openblas=str(self.root / "lib/openblas.so"))
+        profile.write_text(json.dumps({"toolchain": tools, "data_directory": str(self.data)}))
+        patcher = patch.object(holdout_prepare, "patch_oracle", return_value="fixture patch")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.exp.update(validation={"fastcalo_toolchain": str(profile)}, initial_project_tarball=str(archive),
+                        sandbox_dir=str(self.workspace), max_continue_loops=1, continue_prompt_file=str(self.continuation))
+        public = [json.loads(path.read_text())["cells"] for path in REFERENCES]
+        # Synthetic device records, real bwrap mounts, process tracking and comparison.
+        self.worker.write_text(self.worker.read_text().replace("    assert c['controls']['first_event']", f"""
+    if 'FASTCALO_CAPTURE_CALLS' in os.environ:
+        assert c['controls']=={{'first_event':0, 'seed':42}}
+        assert not (pathlib.Path(c['build'])/'CMakeCache.txt').exists()
+        assert not (pathlib.Path('build_omp')/'poison').exists()
+        mode=c['backend']
+        source=pathlib.Path('source.cpp').read_text()
+        rows=[dict(type='capture_start',schema_version=2,backend=mode,token=c['token'])]
+        for i,cells in enumerate({public!r}):
+            if 'regression' in source and mode=='omp': cells=[]
+            rows.append(dict(type='cells',call_index=i,calo_sample=i+1,pdg_id=11,nhits=(1220,4944)[i],
+                             cells=cells,count=len(cells),device_copy=True,target_submits=1,target_devices=[0],
+                             offload_evidence='cuda-launch-kernel' if mode=='cuda' else 'llvm-target-kernel-v18'))
+        if source!='crash' or mode!='omp':
+            rows.append(dict(type='capture_end',calls=2,returned_calls=2,token=c['token']))
+        pathlib.Path(c['capture']).write_text(''.join(json.dumps(r)+'\\n' for r in rows))
+        if source=='crash' and mode=='omp':
+            print("TROOT::EndOfProcessCleanups TFile::Close")
+            sys.exit(139)
+        sys.exit(0)
+    assert c['controls']['first_event']"""))
+        self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
+        self.publish()
+
+    def test_managed_fresh_builds_regression_and_final_private_binding(self):
+        self.managed_public()
+        self.agent.write_text("""from pathlib import Path
+p=Path("source.cpp")
+if p.read_text()=="crash":
+    p.write_text("regression")
+else:
+    p.write_text("crash")
+    Path('build_omp').mkdir()
+    Path('build_omp/poison').touch()
+print('DONE')
+""")
+        result = self.run_experiment()
+        self.assertEqual(result["cuda_baseline"]["status"], "passed", result.get("launch_error"))
+        self.assertEqual(result["continue_loops"], 1, result.get("validation", {}).get("error"))
+        self.assertEqual(result["status"], "validation_failed")
+        self.assertEqual(result["holdout_validation"]["status"], "passed")
+        candidates = result["candidates"]
+        self.assertEqual([Path(c["source"], "source.cpp").read_text() for c in candidates], ["crash", "regression"])
+        self.assertEqual(candidates[-1]["source_tree_sha256"], result["holdout_validation"]["source_tree_sha256"])
+        self.assertEqual(len(candidates[-1]["regressions"]), 2)
+        self.assertIn("OpenMP call 2", candidates[-1]["regressions"][1])
+        prompt = Path(result["run_dir"], "continue-1/continuation_prompt.txt").read_text()
+        self.assertIn("numerical=passed, execution=failed, capture=incomplete", prompt)
+        self.assertNotIn("99173", prompt)
+        self.assertIn("Public regression", render_result("test", result))
+
+    def test_managed_baseline_cache_and_dependency_change(self):
+        self.managed_public()
+        for cached in (False, True, False):
+            if cached:
+                self.assertTrue((self.root / "control/environments/cuda-baselines").is_dir())
+            result = self.run_experiment()
+            self.assertEqual(result["task_status"], "passed", result.get("launch_error") or result.get("validation", {}).get("error"))
+            self.assertEqual(result["cuda_baseline"]["cached"], cached)
+            if cached:
+                (self.root / "lib/openblas.so").write_text("changed")
+
+    def test_development_cutoff_still_runs_private_after_public_failure(self):
+        self.managed_public()
+        self.exp.update(timeout_seconds=12, final_validation_reserve_seconds=9)
+        self.agent.write_text("from pathlib import Path\nimport time\n"
+                              "Path('source.cpp').write_text('regression')\ntime.sleep(60)")
+        result = self.run_experiment()
+        self.assertEqual(result["timeout_scope"], "development")
+        self.assertEqual(result["process_cleanup"]["status"], "completed")
+        self.assertEqual(result["validation"]["status"], "failed")
+        self.assertEqual(result["validation"]["trigger"], "after_agent_timeout")
+        self.assertEqual(result["holdout_validation"]["status"], "passed")
+        self.assertEqual(result["continue_loops"], 0)
+        self.assertEqual(result["task_status"], "failed")
+
+    def test_private_rejects_source_drift_after_managed_validation(self):
+        from agent_harness.fastcalo_managed import ManagedFastCalo
+        self.managed_public()
+        run = ManagedFastCalo.run
+
+        def drift(*args, **kwargs):
+            result = run(*args, **kwargs)
+            (self.workspace / "source.cpp").write_text("different submission")
+            return result
+
+        with patch.object(ManagedFastCalo, "run", drift):
+            result = self.run_experiment()
+        self.assertEqual(result["validation"]["status"], "passed")
+        self.assertEqual(result["holdout_validation"]["failure_stage"], "source_freeze")
+        self.assertFalse(result["holdout_validation"]["execution_started"])
+        self.assertEqual(result["task_status"], "failed")
+
+    def test_bad_trusted_cuda_never_launches_or_caches(self):
+        self.managed_public()
+        self.worker.write_text(self.worker.read_text().replace("target_submits=1", "target_submits=0"))
+        self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
+        self.publish()
+        self.agent.write_text("open('launched','w').close()")
+        result = self.run_experiment()
+        self.assertEqual(result["cuda_baseline"]["status"], "failed", result.get("launch_error"))
+        self.assertTrue(result["cuda_baseline"]["infrastructure_failure"])
+        self.assertFalse((self.workspace / "launched").exists())
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["holdout_validation"]["status"], "not_run")
+        self.assertFalse(list((self.root / "control/environments/cuda-baselines").glob("*.json")))
+
+    def test_protected_inputs_are_frozen_as_regular_files(self):
+        self.exp["protected_input_files"] = {"FastCaloSimAnalyzer/data": {
+            "source_dir": str(self.data), "files": ["input"], "read_only": True}}
+        self.agent.write_text("""import pathlib, subprocess
+path = pathlib.Path("FastCaloSimAnalyzer/data/input")
+assert subprocess.run(["ln", "-sf", "/tmp/alias", str(path)]).returncode != 0
+assert path.read_text() == "synthetic immutable input"
+print("DONE")
+""")
+        result = self.run_experiment()
+        self.assertEqual(result["task_status"], "passed", result.get("holdout_validation"))
+        self.assertEqual(result["protected_input_integrity"]["status"], "passed")
+        frozen = Path(result["run_dir"]) / "validation/holdout/source/FastCaloSimAnalyzer/data/input"
+        self.assertFalse(frozen.is_symlink())
+        self.assertEqual(frozen.read_text(), "synthetic immutable input")
+        self.assertFalse(frozen.samefile(self.data / "input"))
+        self.assertFalse(frozen.samefile(self.workspace / "FastCaloSimAnalyzer/data/input"))
+
+    def test_recheck_before_private_benchmark_blocks_changed_workspace_copy(self):
+        self.exp["protected_input_files"] = {"data": {"source_dir": str(self.data), "files": ["input"]}}
+        self.exp["validation"] = {"command": ["/bin/true"]}
+        from agent_harness import runner
+        validate = runner.run_validation
+
+        def drift(*args, **kwargs):
+            result = validate(*args, **kwargs)
+            target = self.workspace / "data/input"
+            target.unlink()
+            target.symlink_to(self.data / "input")
+            return result
+
+        with patch.object(runner, "run_validation", side_effect=drift), \
+             patch.object(holdout.HoldoutValidation, "run") as private:
+            result = self.run_experiment()
+        private.assert_not_called()
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["validation"]["status"], "passed")
+        self.assertEqual(result["holdout_validation"]["status"], "not_run")
+        self.assertEqual(result["protected_input_integrity"]["status"], "failed")
+        self.assertIn("symlink", result["protected_input_integrity"]["error"])
+
+    def test_expired_run_never_starts_private_validation(self):
+        self.exp["timeout_seconds"] = 1
+        self.agent.write_text("import time; time.sleep(30)")
+        with patch.object(holdout.HoldoutValidation, "run") as benchmark:
+            result = self.run_experiment()
+        benchmark.assert_not_called()
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["process_cleanup"]["status"], "completed")
+        self.assertEqual(result["holdout_validation"]["status"], "not_run")
+        self.assertEqual(result["holdout_validation"]["reason"], result["timeout_reason"])
+        self.assertIn("Private benchmark: NOT RUN", render_result("fixture", result))
+
+    def test_private_build_and_execution_share_the_remaining_run_budget(self):
+        self.exp["timeout_seconds"] = 30
+        artifacts = holdout.build_artifacts
+        with patch("agent_harness.runner.time") as clock, patch("agent_harness.run_deadline.time", clock), \
+             patch("agent_harness.holdout.time", clock):
+            clock.monotonic.return_value = 100
+            run = holdout.HoldoutValidation.run
+
+            def benchmark(manager, run_dir, *, deadline):
+                clock.monotonic.return_value += 28
+                return run(manager, run_dir, deadline=deadline)
+
+            def build(path):
+                clock.monotonic.return_value += 2
+                return artifacts(path)
+
+            with patch.object(holdout.HoldoutValidation, "run", benchmark), \
+                 patch.object(holdout, "build_artifacts", side_effect=build):
+                result = self.run_experiment()
+        self.assertEqual(result["status"], "timeout")
+        self.assertEqual(result["attempts"][-1]["status"], "completed")
+        self.assertEqual(result["task_status"], "failed")
+        private = result["holdout_validation"]
+        self.assertEqual(private["status"], "timeout")
+        self.assertEqual(private["timeout_scope"], "run")
+        self.assertEqual(private["timeout_seconds"], 10)
+        self.assertEqual(private["effective_timeout_seconds"], 2)
+        self.assertFalse(private["execution_started"])
+        self.assertEqual(json.loads(Path(private["report_file"]).read_text()), private)
+
     def test_private_run_uses_frozen_readonly_source_artifact_and_hidden_expected_output(self):
         (self.workspace / "build-cpu").mkdir()
         (self.workspace / "build-cpu/setup.sh").symlink_to("../source.cpp")
@@ -362,6 +595,38 @@ else:
         self.assertEqual(result["fidelity_tests"]["private_call_2"]["matched_cells"], 1)
         self.assertIn("Task status: SUCCESS", render_result("fixture", result))
         self.assertNotIn("validation", result)
+
+    def test_source_errors_get_a_repair_attempt_without_private_feedback(self):
+        self.exp.update(continue_prompt_file=str(self.continuation), max_continue_loops=1)
+        self.agent.write_text("""import pathlib, sys
+prompt = sys.stdin.read()
+data = pathlib.Path('data')
+if not data.exists():
+    data.mkdir()
+    for name in ('DSID_DB.txt', 'InputSamplesList.txt'):
+        (data / name).symlink_to('../source.cpp')
+    pathlib.Path('CMakeCache.txt').touch()
+    pathlib.Path('build_omp').mkdir()
+    pathlib.Path('build_omp/excluded').symlink_to('../source.cpp')
+else:
+    assert 'Source integrity failed' in prompt
+    assert 'data/DSID_DB.txt' in prompt and 'data/InputSamplesList.txt' in prompt
+    assert 'CMakeCache.txt' in prompt and 'build_omp/excluded' not in prompt
+    assert '99173' not in prompt and 'fixture-suite' not in prompt
+    for path in data.iterdir():
+        path.unlink()
+    pathlib.Path('CMakeCache.txt').unlink()
+print('DONE')
+""")
+        result = self.run_experiment()
+        self.assertEqual(result['task_status'], 'passed')
+        first, last = result['attempts']
+        self.assertEqual(first['source_integrity']['status'], 'failed')
+        self.assertEqual(first['task_status'], 'failed')
+        self.assertEqual(last['source_integrity']['status'], 'passed')
+        self.assertNotIn('holdout_validation', first)
+        self.assertNotIn('validation', last)
+        self.assertEqual(result['holdout_validation']['status'], 'passed')
 
     def test_final_public_failure_still_reports_private_checks_and_cannot_succeed(self):
         validator = self.root / "fastcalo.sh"

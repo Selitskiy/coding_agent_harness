@@ -7,6 +7,7 @@ import io
 import json
 import math
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -18,10 +19,11 @@ if __name__ == "__main__" and not __package__:
     __package__ = "agent_harness"
 
 from .config import load_config
-from .fidelity import fidelity_passed
+from .fidelity import diagnostic_detail, fidelity_passed
 from .processes import ProcessCleanupError, ProcessRun
 from .reporting import configuration_summary
 from .retrospective import ASSESSMENT_BASIS
+from .run_deadline import RunDeadline
 from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary
 from .numerical_summary import final_openmp_summary
 from .runner import (TaskInterrupted, conditional_success_reason, execute, provider_error,
@@ -91,10 +93,25 @@ def _elapsed_time(result: dict) -> str:
         duration = result.get("metrics", {}).get("duration_seconds")
     if duration is None:
         return "unknown"
+    return _format_duration(duration)
+
+
+def _format_duration(duration: float) -> str:
     hours, remainder = divmod(round(duration * 1000), 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
     seconds, milliseconds = divmod(remainder, 1000)
     return f"{duration:,.3f} seconds ({hours:02d}:{minutes:02d}:{seconds:02d}.{milliseconds:03d})"
+
+
+def _print_continuation(index: int, limit: int, deadline: RunDeadline) -> None:
+    remaining = deadline.remaining()
+    print(f"  Continuation: {index}/{limit}")
+    print(f"  Run timeout: {_format_duration(deadline.timeout_seconds)}")
+    print(f"  Elapsed time: {_format_duration(deadline.timeout_seconds - remaining)}")
+    if deadline.reserve_seconds:
+        print(f"  Remaining development time: {_format_duration(max(0, remaining - deadline.reserve_seconds))}")
+        print(f"  Final validation reserve: {_format_duration(deadline.reserve_seconds)}")
+    print(f"  Remaining time: {_format_duration(remaining)}", flush=True)
 
 
 def _print_report_timestamp(*, file=None) -> None:
@@ -116,8 +133,16 @@ def _validation_result(result: dict) -> dict | None:
 
 def _task_outcome(result: dict) -> tuple[str, str]:
     """Require independent evidence before reporting a task as successful."""
+    if result.get("timeout_scope") == "run":
+        return "failed", "run timeout"
+    if (result.get("cuda_baseline") or {}).get("infrastructure_failure"):
+        return "failed", "CUDA baseline failed before agent launch"
+    if (result.get("protected_input_integrity") or {}).get("status") == "failed":
+        return "failed", "protected input verification failed"
     if (result.get("validation") or {}).get("infrastructure_failure") is True:
         return "failed", "public validation blocked by infrastructure"
+    if result.get("source_integrity", {}).get("status") == "failed":
+        return "failed", "source integrity check failed"
     if not fidelity_passed(result):
         return "failed", "required fidelity tests failed or missing"
     private = result.get("holdout_validation")
@@ -160,7 +185,8 @@ def _print_fidelity(result, *, file=None):
         matched = row.get("matched_cells")
         expected = row.get("expected_cells")
         counts = f"{matched if matched is not None else '?'}/{expected or '?'} cells"
-        return f"{counts}, max absolute error={value}"
+        detail = diagnostic_detail(row)
+        return f"{counts}, max absolute error={value}" + (", " + detail if detail else "")
 
     def backend_label(name, backend):
         if backend["status"] == "not_run":
@@ -200,6 +226,28 @@ def _print_task_status(result: dict, *, file=None) -> None:
     found = result.get("successful_marker_found", agent.get("successful_marker_found"))
     marker_status = ("FOUND" if found else "MISSING") if marker else "NOT CONFIGURED"
     print(f"  Completion marker: {marker_status} (agent-reported)", file=file)
+    if result.get("protected_input_files"):
+        prepared = result["protected_input_files"]["status"].replace("_", " ").upper()
+        check = result.get("protected_input_integrity") or {}
+        verified = check.get("status", "not_run").replace("_", " ").upper()
+        print(f"  Protected inputs: {prepared} (integrity={verified})", file=file)
+        if check.get("error"):
+            print(f"    {check['error']}", file=file)
+    if result.get("source_integrity"):
+        check = result["source_integrity"]
+        print(f"  Source integrity: {check['status'].upper()}", file=file)
+        for error in check["errors"]:
+            print(f"    {error}", file=file)
+    baseline = result.get("cuda_baseline")
+    if baseline:
+        cached = " (cached)" if baseline.get("cached") else ""
+        print(f"  CUDA baseline: {baseline['status'].upper().replace('_', ' ')}{cached}", file=file)
+        if baseline.get("reason"):
+            print(f"    {baseline['reason']}", file=file)
+    for candidate in result.get("candidates", []):
+        print(f"  Candidate {candidate['attempt']} ({candidate['validation_status']}): {candidate['source']}", file=file)
+        for line in candidate["regressions"]:
+            print(f"    {line}", file=file)
     validation = _validation_result(result)
     if validation is None:
         print("  Validation: NOT CONFIGURED", file=file)
@@ -210,7 +258,8 @@ def _print_task_status(result: dict, *, file=None) -> None:
                  "not_run": "NOT RUN"}.get(status, "NOT RUN")
         exit_code = validation.get("exit_code")
         detail = f" (exit={exit_code})" if exit_code is not None else ""
-        print(f"  Validation: {label}{detail}", file=file)
+        reason = f" — {validation['reason']}" if validation.get("reason") else ""
+        print(f"  Validation: {label}{detail}{reason}", file=file)
         if validation.get("error"):
             print(f"  Validation error: {validation['error']}", file=file)
         if validation.get("infrastructure_failure"):
@@ -237,10 +286,12 @@ def _print_task_status(result: dict, *, file=None) -> None:
               f"missing={count('missing_cell_count')}, unexpected={count('unexpected_cell_count')}", file=file)
     private = result.get("holdout_validation")
     if private is not None:
-        print(f"  Private benchmark: {private.get('status', 'not_run').upper()} "
-              f"(suite={private.get('suite_id')}, cases=1, events=1)", file=file)
+        label = private.get("status", "not_run").upper().replace("_", " ")
+        reason = f" — {private['reason']}" if private.get("reason") and not private.get("failure_stage") else ""
+        print(f"  Private benchmark: {label} "
+              f"(suite={private.get('suite_id')}, cases=1, events=1){reason}", file=file)
         if private.get("failure_stage"):
-            phase = private["failure_stage"].replace("_", " ")
+            phase = private["failure_stage"].replace("_", " ").replace("root shutdown", "ROOT shutdown")
             reason = f" — {private['reason']}" if private.get("reason") else ""
             print(f"  Private benchmark failure stage: {phase}{reason}", file=file)
         error = private.get("maximum_absolute_error")
@@ -282,6 +333,11 @@ def _write_result(name: str, result: dict, *, file=None) -> None:
         print(f"  {_format_process_cleanup(result['startup_process_cleanup'])}", file=file)
     if result.get("timeout_reason"):
         print(f"  Timeout: {result['timeout_reason']}", file=file)
+    if reserve := result.get("final_validation_reserve_seconds"):
+        print(f"  Final validation reserve: {_format_duration(reserve)}", file=file)
+    if result.get("timeout_scope") == "run":
+        print(f"  Run timeout: {_format_duration(result['timeout_seconds'])}", file=file)
+        print(f"  Continuations executed: {result['continue_loops']}/{result['max_continue_loops']}", file=file)
     _print_report_timestamp(file=file)
     print(f"  Elapsed time: {_elapsed_time(result)}", file=file)
     print(f"  run_dir: {result['run_dir']}", file=file)
@@ -391,12 +447,35 @@ def _report_result(name: str, result: dict) -> None:
     sys.stdout.write(text)
 
 
+@contextmanager
+def _run_processes(args, mode: str, *, first_run: bool):
+    """Finish process tracking before another run can sweep or reset its sandbox."""
+    if args.skip_process_cleanup:
+        mode = "disabled"
+    skip = mode == "disabled" or (mode == "startup_only" and not first_run)
+    processes = ProcessRun(Path(__file__).resolve().parent.parent,
+                           grace_seconds=args.process_cleanup_grace_seconds, skip_cleanup=skip)
+    try:
+        report = processes.preview() if args.dry_run else processes.start()
+        report["mode"] = mode
+        if not args.dry_run:
+            print(_format_process_cleanup(report), flush=True)
+        yield report
+    finally:
+        if not args.dry_run:
+            try:
+                processes.close()
+            except OSError as exc:
+                raise ProcessCleanupError(f"Process tracking finalization failed: {exc}") from exc
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Run configured coding-agent CLI experiments")
     ap.add_argument("--config", "-c", default="exaamples/experiments.json", help="JSON configuration file")
     ap.add_argument("--list", action="store_true", help="List experiments")
     ap.add_argument("--only", action="append", metavar="NAME", help="Run selected experiment(s); repeatable")
-    ap.add_argument("--repeat", type=int, default=1, help="Repeat each selected experiment")
+    ap.add_argument("--repeat", type=int, metavar="N",
+                    help="Override each selected experiment's repeat count (default: 1 run if unset)")
     ap.add_argument("--set", action="append", metavar="KEY=VALUE",
                     help="Override inference setting; supports nested provider_options.foo=VALUE")
     ap.add_argument("--model", help="Override model for selected experiments")
@@ -406,7 +485,7 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-sandbox-cleanup", action="store_true",
                     help="Reuse an existing sandbox_dir without clearing it or restoring the initial archive")
     ap.add_argument("--skip-process-cleanup", action="store_true",
-                    help="Keep previous harness runs alive; this launch is still tracked for future cleanup")
+                    help="Skip cleanup before all selected runs and keep tracking them for future cleanup")
     ap.add_argument("--process-cleanup-grace-seconds", type=float, default=5, metavar="SECONDS",
                     help="Allow previous harness processes SECONDS to stop before SIGKILL (default: 5)")
     ap.add_argument("--block-path", action="append", metavar="DIR",
@@ -419,12 +498,10 @@ def main(argv=None) -> int:
                     help="Disable MCP connections and tools, independently of native web search")
     ap.add_argument("--dry-run", action="store_true", help="Plan command and mappings without invoking agents")
     args = ap.parse_args(argv)
-    if args.repeat < 1:
+    if args.repeat is not None and args.repeat < 1:
         ap.error("--repeat must be >= 1")
     if not math.isfinite(args.process_cleanup_grace_seconds) or args.process_cleanup_grace_seconds < 0:
         ap.error("--process-cleanup-grace-seconds must be a finite nonnegative number")
-    processes = None
-    startup_cleanup = None
     try:
         config, base = load_config(args.config)
         if args.list:
@@ -452,15 +529,8 @@ def main(argv=None) -> int:
             for name in parts[:-1]:
                 target = target.setdefault(name, {})
             target[parts[-1]] = value
-        if matched:
-            processes = ProcessRun(Path(__file__).resolve().parent.parent,
-                                   grace_seconds=args.process_cleanup_grace_seconds,
-                                   skip_cleanup=args.skip_process_cleanup)
-            if args.dry_run:
-                startup_cleanup = processes.preview()
-            else:
-                startup_cleanup = processes.start()
-                print(_format_process_cleanup(startup_cleanup), flush=True)
+        default_cleanup = (config.get("defaults") or {}).get("process_cleanup", "before_each_run")
+        first_run = True
         for source in matched:
             experiment = copy.deepcopy(source)
             if overrides:
@@ -486,16 +556,33 @@ def main(argv=None) -> int:
                     raise ValueError("experiment_environment must be an object")
                 experiment["experiment_environment"] = {
                     **experiment.get("experiment_environment", {}), "mode": args.environment_mode}
-            for _ in range(args.repeat):
-                try:
-                    summary = configuration_summary(config, experiment)
-                    if not args.dry_run:
-                        print(f"{experiment['name']}: starting")
-                        _print_configuration(summary)
-                    result = execute(config, experiment, base, dry_run=args.dry_run,
-                                     skip_sandbox_cleanup=args.skip_sandbox_cleanup)
-                    if startup_cleanup is not None:
-                        result.setdefault("startup_process_cleanup", startup_cleanup)
+            repeat = args.repeat if args.repeat is not None else experiment.get("repeat", 1)
+            mode = experiment.get("process_cleanup", default_cleanup)
+            for index in range(1, repeat + 1):
+                # Cleanup and finalization errors must stop the entire schedule.
+                with _run_processes(args, mode, first_run=first_run) as startup_cleanup:
+                    first_run = False
+                    try:
+                        summary = configuration_summary(config, experiment)
+                        if not args.dry_run:
+                            progress = f" run {index}/{repeat}" if repeat > 1 else ""
+                            print(f"{experiment['name']}: starting{progress}")
+                            _print_configuration(summary)
+                        result = execute(config, experiment, base, dry_run=args.dry_run,
+                                         skip_sandbox_cleanup=args.skip_sandbox_cleanup,
+                                         on_continuation=_print_continuation)
+                        interrupted = False
+                    except TaskInterrupted as exc:
+                        result = exc.result
+                        interrupted = True
+                    except Exception as exc:
+                        failed += 1
+                        print(f"{experiment['name']}: ERROR: {exc}", file=sys.stderr)
+                        if not args.dry_run:
+                            print("  Task status: FAILURE (error)", file=sys.stderr)
+                            _print_report_timestamp(file=sys.stderr)
+                        continue
+                    result.setdefault("startup_process_cleanup", startup_cleanup)
                     _include_configuration(result, summary)
                     if args.dry_run:
                         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -503,21 +590,14 @@ def main(argv=None) -> int:
                         if _task_outcome(result)[0] in {"failed", "conditional_success"}:
                             failed += 1
                         _report_result(experiment["name"], result)
-                except TaskInterrupted as exc:
-                    if startup_cleanup is not None:
-                        exc.result.setdefault("startup_process_cleanup", startup_cleanup)
-                    _include_configuration(exc.result, summary)
-                    if args.dry_run:
-                        print(json.dumps(exc.result, indent=2, ensure_ascii=False))
-                    else:
-                        _report_result(experiment["name"], exc.result)
-                    return 130
-                except Exception as exc:
-                    failed += 1
-                    print(f"{experiment['name']}: ERROR: {exc}", file=sys.stderr)
-                    if not args.dry_run:
-                        print("  Task status: FAILURE (error)", file=sys.stderr)
-                        _print_report_timestamp(file=sys.stderr)
+                    if interrupted:
+                        return 130
+                    if result.get("timeout_scope") in ("run", "development"):
+                        for stage in (result, result.get("validation"), result.get("holdout_validation")):
+                            cleanup = (stage or {}).get("process_cleanup") or {}
+                            if cleanup.get("status") == "failed":
+                                raise ProcessCleanupError(
+                                    f"Timed-out process cleanup failed in {result['run_dir']}. Stopping the schedule.")
         return 1 if failed else 0
     except ProcessCleanupError as exc:
         print(f"Process cleanup error: {exc}", file=sys.stderr)
@@ -527,13 +607,6 @@ def main(argv=None) -> int:
     except (OSError, ValueError, KeyError) as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
-    finally:
-        if processes is not None:
-            try:
-                processes.close()
-            except OSError as exc:
-                print(f"Process tracking finalization error: {exc}", file=sys.stderr)
-                return 2
 
 
 if __name__ == "__main__":

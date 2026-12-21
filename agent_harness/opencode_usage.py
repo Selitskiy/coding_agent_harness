@@ -35,7 +35,7 @@ def usage_settings(config: dict, exp: dict, agent: dict) -> tuple[str | None, bo
     return version, mode
 
 
-def detect_version(command, cwd: Path, env: dict, *,
+def detect_version(command, cwd: Path, env: dict, *, timeout: float = 5,
                    command_prefix: list[str] | None = None) -> tuple[str | None, str | None]:
     argv = argv_parts(command)
     # Arbitrary wrappers may ignore --version and start a real task. They can
@@ -44,7 +44,7 @@ def detect_version(command, cwd: Path, env: dict, *,
         return None, "OpenCode version probe skipped for a custom command; set opencode_version to declare its format."
     try:
         result = subprocess.run([*(command_prefix or []), *argv, "--version"], cwd=cwd, env=env,
-                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None, "OpenCode version probe failed; token normalization will use totals or explicit settings."
     version = parse_version(result.stdout) if result.returncode == 0 else None

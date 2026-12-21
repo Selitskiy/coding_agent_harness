@@ -37,11 +37,11 @@ def _input(value):
     return result
 
 
-def _records(raw, backend, token):
+def _records(raw, backend, token, *, diagnostics=False):
     if len(raw) > MAX_CAPTURE:
         raise ValueError("Oversized all-call capture")
     rows = [_json(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
-    if len(rows) < 3 or not all(isinstance(row, dict) for row in rows):
+    if len(rows) < 2 or not all(isinstance(row, dict) for row in rows):
         raise ValueError("Missing or incomplete all-call output")
     start, end = rows[0], rows[-1]
     nonce = start.get("token")
@@ -50,13 +50,17 @@ def _records(raw, backend, token):
             or start.get("backend") != backend or not isinstance(nonce, str)
             or not re.fullmatch("[0-9a-f]{32}", nonce) or (token is not None and nonce != token)):
         raise ValueError("Wrong capture schema, backend, selection, or invocation nonce")
-    count = _integer(end.get("calls"), minimum=1, maximum=10000)
-    if (end.get("type") != "capture_end" or end.get("token") != nonce
+    if diagnostics and end.get("type") == "cells":
+        end = None
+        count = _integer(len(rows) - 1, minimum=1, maximum=10000)
+    else:
+        count = _integer(end.get("calls"), minimum=1, maximum=10000)
+    if end is not None and (end.get("type") != "capture_end" or end.get("token") != nonce
             or type(end.get("returned_calls")) is not int or end["returned_calls"] != count
             or len(rows) != count + 2):
         raise ValueError("Missing calls, normal returns, or capture finalization")
     calls = {}
-    for row in rows[1:-1]:
+    for row in rows[1:count + 1]:
         if row.get("type") != "cells":
             raise ValueError("Invalid GPU call output")
         index = _integer(row.get("call_index"), maximum=count-1)
@@ -66,7 +70,7 @@ def _records(raw, backend, token):
     return [calls[i] for i in range(count)], end
 
 
-def _read_call(row, backend, end):
+def _read_map(row, backend):
     # Original schema-2 captures predate namespace reporting.
     namespace = row.get("backend_namespace")
     if "backend_namespace" in row and not (namespace == "CaloGpuGeneral_cu" or
@@ -76,6 +80,10 @@ def _read_call(row, backend, end):
     cells = _cells(row.get("cells"))
     if _integer(row.get("count"), maximum=2000) != len(cells):
         raise ValueError("Cell count differs from unique output entries")
+    return {"input": inputs, "cells": cells, "backend_namespace": namespace}
+
+
+def _offload(row, backend, end):
     if row.get("device_copy") is not True:
         raise ValueError("Cell count did not come from a device-to-host copy")
     submits = _integer(row.get("target_submits"))
@@ -96,27 +104,29 @@ def _read_call(row, backend, end):
             _integer(end.get("runtime_device_mask"), minimum=1, maximum=2**63-1)
         else:
             raise ValueError("Unsupported OpenMP kernel evidence")
-    return {"input": inputs, "cells": cells, "target_submits": submits, "target_devices": devices,
-            "offload_evidence": evidence, "backend_namespace": namespace}
+    return {"target_submits": submits, "target_devices": devices, "offload_evidence": evidence}
 
 
 def read_all(raw: bytes, backend: str, token: str | None = None):
     rows, end = _records(raw, backend, token)
-    calls = [_read_call(row, backend, end) for row in rows]
+    calls = [{**_read_map(row, backend), **_offload(row, backend, end)} for row in rows]
     if not any(row["cells"] for row in calls):
         raise ValueError("No complete, nonempty simulation trajectory was observed")
     return calls
 
 
 def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="omp", process_exit=0,
-                fidelity_calls=None):
+                fidelity_calls=None, execution_stage="execution"):
     """Compare selected 1-based calls. Oracle preparation always checks the full event."""
     report = {"schema_version": 1, "kind": "fastcalo_holdout_comparison", "status": "failed",
               "absolute_tolerance": float(TOLERANCE), "maximum_absolute_error": None,
               "coverage": "unavailable", "expected_cells": None, "actual_cells": None,
               "expected_calls": None, "actual_calls": None, "matched_cells": 0,
+              "execution_status": "passed" if process_exit == 0 else "failed",
+              "capture_status": "invalid", "numerical_status": "unavailable", "offload_status": "unverified",
               "missing_cells": 0, "unexpected_cells": 0, "calls": [], "errors": []}
     if process_exit != 0:
+        report["failure_stage"] = execution_stage
         report["errors"].append(f"Submitted simulation exited with status {process_exit}")
     try:
         expected = read_all(expected_raw, "cuda")
@@ -125,8 +135,10 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
             raise ValueError("Invalid or unavailable private fidelity call")
         report.update(expected_calls=len(expected), fidelity_calls=selected,
                       expected_cells=sum(len(expected[n - 1]["cells"]) for n in selected))
-        actual, end = _records(actual_raw, backend, token)
-        report.update(actual_calls=len(actual), actual_cells=0)
+        actual, end = _records(actual_raw, backend, token, diagnostics=True)
+        report.update(actual_calls=len(actual), actual_cells=0, capture_status="complete" if end else "incomplete")
+        if not end:
+            report["errors"].append("Missing capture finalization")
         if len(actual) > len(expected):
             report["errors"].append("GPU call count differs from the frozen reference")
         differences_seen = []
@@ -135,17 +147,27 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
             reference = expected[index]
             before = reference["cells"]
             row = {"call_index": index, "status": "failed", "expected_cells": len(before),
+                   "execution_status": report["execution_status"], "capture_status": report["capture_status"],
+                   "offload_status": "unverified", "numerical_status": "unavailable",
                    "actual_cells": None, "matched_cells": 0, "maximum_absolute_error": None}
+            if process_exit != 0:
+                row["failure_stage"] = execution_stage
             report["calls"].append(row)
             try:
                 if index >= len(actual):
                     raise ValueError("Missing GPU call")
-                produced = _read_call(actual[index], backend, end)
+                produced = _read_map(actual[index], backend)
             except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                report["capture_status"] = row["capture_status"] = "invalid"
                 row["error"] = str(exc)
                 report["errors"].append(f"GPU call {number}: {exc}")
                 report["missing_cells"] += len(before)
                 continue
+            try:
+                row.update(_offload(actual[index], backend, end or {}), offload_status="verified")
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                row["error"] = str(exc)
+                report["errors"].append(f"GPU call {number}: {exc}")
             after = produced["cells"]
             report["actual_cells"] += len(after)
             common = before.keys() & after.keys()
@@ -157,23 +179,27 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
                           for key in sorted(common) if abs(before[key] - after[key]) > TOLERANCE]
             inputs_match = reference["input"] == produced["input"]
             passed = bool(common) and inputs_match and not missing and not extra and not mismatches
-            row.update({"status": "passed" if passed and process_exit == 0 else "failed",
+            row.update({"status": "passed" if passed and process_exit == 0 and end and "error" not in row else "failed",
+                "numerical_status": "passed" if passed else "failed",
                 "backend_namespace": produced["backend_namespace"],
                 "inputs_match": inputs_match, "expected_cells": len(before), "actual_cells": len(after),
                 "matched_cells": len(common), "missing_cell_ids": missing, "unexpected_cell_ids": extra,
                 "maximum_absolute_error": float(max(differences)) if differences else None,
-                "energy_mismatches": mismatches, "target_submits": produced["target_submits"],
-                "target_devices": produced["target_devices"], "offload_evidence": produced["offload_evidence"]})
+                "energy_mismatches": mismatches})
             report["matched_cells"] += len(common)
             report["missing_cells"] += len(missing)
             report["unexpected_cells"] += len(extra)
             if not passed:
                 report["errors"].append(f"GPU call {number}: scalar/RNG inputs, cell IDs, or energies differ")
+        if all(r["offload_status"] == "verified" for r in report["calls"]):
+            report["offload_status"] = "verified"
+        states = {r["numerical_status"] for r in report["calls"]}
+        report["numerical_status"] = "passed" if states == {"passed"} else "failed" if "failed" in states else "unavailable"
         if differences_seen:
             report["maximum_absolute_error"] = float(max(differences_seen))
             report["coverage"] = ("complete" if len(actual) <= len(expected) and not report["missing_cells"]
                                   and not report["unexpected_cells"] else "partial")
-    except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError) as exc:
         report["errors"].append(f"Invalid held-out output: {exc}")
     if not report["errors"]:
         report["status"] = "passed"

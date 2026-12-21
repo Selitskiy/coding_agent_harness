@@ -11,6 +11,8 @@ from collections import deque
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
+from .run_deadline import RunDeadline
+
 
 MANIFEST_NAME = ".agent-harness-project.json"
 STAGE_PREFIX = ".agent-harness-project-"
@@ -59,7 +61,7 @@ def _resolve_link(name: str, links: dict[str, str]) -> None:
             pending.extendleft(reversed(PurePosixPath(target).parts))
 
 
-def _scan_archive(path: Path) -> tuple[list[tarfile.TarInfo], list[str]]:
+def _scan_archive(path: Path, deadline: RunDeadline | None = None) -> tuple[list[tarfile.TarInfo], list[str]]:
     """Validate member names, types, links, and complete regular-file payloads."""
     members: list[tarfile.TarInfo] = []
     entries: dict[str, tarfile.TarInfo] = {}
@@ -68,6 +70,8 @@ def _scan_archive(path: Path) -> tuple[list[tarfile.TarInfo], list[str]]:
     try:
         with tarfile.open(path, "r:*") as archive:
             for member in archive:
+                if deadline:
+                    deadline.check()
                 name = _name(member.name, root_entry=member.isdir())
                 if not name:
                     continue
@@ -92,7 +96,8 @@ def _scan_archive(path: Path) -> tuple[list[tarfile.TarInfo], list[str]]:
                         raise ValueError(f"Missing tar archive file payload: {name!r}")
                     with stream:
                         while stream.read(1024 * 1024):
-                            pass
+                            if deadline:
+                                deadline.check()
                 entries[name] = member
                 members.append(member)
                 roots.add(root)
@@ -101,6 +106,8 @@ def _scan_archive(path: Path) -> tuple[list[tarfile.TarInfo], list[str]]:
     if not members:
         raise ValueError(f"Project tarball is empty: {path}")
     for name, member in entries.items():
+        if deadline:
+            deadline.check()
         for parent in PurePosixPath(name).parents:
             entry = entries.get(str(parent))
             if entry is not None and not entry.isdir():
@@ -123,7 +130,8 @@ def _scan_archive(path: Path) -> tuple[list[tarfile.TarInfo], list[str]]:
     return members, sorted(roots)
 
 
-def inspect_project_tarball(source: Path, sandbox: Path, *, protected_paths: Iterable[Path] = ()) -> dict:
+def inspect_project_tarball(source: Path, sandbox: Path, *, protected_paths: Iterable[Path] = (),
+                            deadline: RunDeadline | None = None) -> dict:
     """Return the preparation plan without creating or removing any paths."""
     source = Path(source).expanduser().resolve()
     sandbox = Path(sandbox).expanduser().resolve()
@@ -140,7 +148,7 @@ def inspect_project_tarball(source: Path, sandbox: Path, *, protected_paths: Ite
             raise ValueError(f"Project cleanup would remove protected path {path}")
     copied = sandbox / source.name
     _root_name(source.name)
-    _, roots = _scan_archive(source)
+    _, roots = _scan_archive(source, deadline)
     if source.name in roots:
         raise ValueError("Tarball contains a top-level path matching its copied archive name")
     cleanup_paths = [str(path) for path in sorted(sandbox.iterdir())] if sandbox.exists() else []
@@ -150,15 +158,17 @@ def inspect_project_tarball(source: Path, sandbox: Path, *, protected_paths: Ite
             "notes": [], "prepared": False}
 
 
-def _extract_staged(archive_path: Path, destination: Path) -> None:
+def _extract_staged(archive_path: Path, destination: Path, deadline: RunDeadline | None = None) -> None:
     # Manual extraction works on Python 3.10 and avoids version-dependent tar
     # extraction filters. Links are created only after all regular file writes.
-    members, _ = _scan_archive(archive_path)
+    members, _ = _scan_archive(archive_path, deadline)
     directories: list[tuple[Path, tarfile.TarInfo]] = []
     hardlinks: list[tarfile.TarInfo] = []
     symlinks: list[tarfile.TarInfo] = []
     with tarfile.open(archive_path, "r:*") as archive:
         for member in members:
+            if deadline:
+                deadline.check()
             target = destination / member.name
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if member.isdir():
@@ -170,7 +180,10 @@ def _extract_staged(archive_path: Path, destination: Path) -> None:
                 if stream is None:
                     raise ValueError(f"Missing staged file payload: {member.name}")
                 with stream, target.open("xb") as output:
-                    shutil.copyfileobj(stream, output)
+                    while block := stream.read(1024 * 1024):
+                        if deadline:
+                            deadline.check()
+                        output.write(block)
                 target.chmod((member.mode & 0o777) | 0o600)
                 os.utime(target, (member.mtime, member.mtime))
             elif member.islnk():
@@ -180,6 +193,8 @@ def _extract_staged(archive_path: Path, destination: Path) -> None:
     while hardlinks:
         pending = []
         for member in hardlinks:
+            if deadline:
+                deadline.check()
             target = destination / member.linkname
             if target.is_file() and not target.is_symlink():
                 os.link(target, destination / member.name)
@@ -189,6 +204,8 @@ def _extract_staged(archive_path: Path, destination: Path) -> None:
             raise ValueError("Unable to resolve staged tar hardlinks")
         hardlinks = pending
     for member in symlinks:
+        if deadline:
+            deadline.check()
         os.symlink(member.linkname, destination / member.name)
     for target, member in sorted(directories, key=lambda item: len(item[0].parts), reverse=True):
         target.chmod((member.mode & 0o777) | 0o700)
@@ -202,9 +219,10 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def prepare_project(source: Path, sandbox: Path, *, protected_paths: Iterable[Path] = ()) -> dict:
+def prepare_project(source: Path, sandbox: Path, *, protected_paths: Iterable[Path] = (),
+                    deadline: RunDeadline | None = None) -> dict:
     """Stage a validated archive, clear the sandbox, then extract and install it."""
-    plan = inspect_project_tarball(source, sandbox, protected_paths=protected_paths)
+    plan = inspect_project_tarball(source, sandbox, protected_paths=protected_paths, deadline=deadline)
     source = Path(plan["source_tarball"])
     sandbox = Path(plan["sandbox_dir"])
     sandbox.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -220,10 +238,12 @@ def prepare_project(source: Path, sandbox: Path, *, protected_paths: Iterable[Pa
         digest = hashlib.sha256()
         with source.open("rb") as stream, staged_archive.open("xb") as output:
             while block := stream.read(1024 * 1024):
+                if deadline:
+                    deadline.check()
                 output.write(block)
                 digest.update(block)
         staged_archive.chmod(0o600)
-        _, staged_roots = _scan_archive(staged_archive)
+        _, staged_roots = _scan_archive(staged_archive, deadline)
         if staged_roots != plan["project_roots"]:
             raise ValueError("Initial project tarball changed during preparation")
         staged_manifest = stage / MANIFEST_NAME
@@ -231,9 +251,13 @@ def prepare_project(source: Path, sandbox: Path, *, protected_paths: Iterable[Pa
                                               "project_roots": plan["project_roots"]}, indent=2), encoding="utf-8")
         staged_manifest.chmod(0o600)
         for target in sorted(sandbox.iterdir()):
+            if deadline:
+                deadline.check()
             _remove(target)
             removed.append(str(target))
-        _extract_staged(staged_archive, sandbox)
+        _extract_staged(staged_archive, sandbox, deadline)
+        if deadline:
+            deadline.check()
         # External staging may be on a different filesystem from the sandbox.
         shutil.move(staged_archive, Path(plan["copied_tarball"]))
         shutil.move(staged_manifest, sandbox / MANIFEST_NAME)

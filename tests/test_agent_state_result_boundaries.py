@@ -76,6 +76,9 @@ class ResultBoundaryTests(unittest.TestCase):
         end.update(calls=2, returned_calls=2)
         other = dict(type="cells", call_index=1, calo_sample=2, pdg_id=11, nhits=4944,
                      count=79, cells=json.loads(second.read_text())["cells"])
+        for row in (first, other):
+            row.update(device_copy=True, target_submits=1, target_devices=[0],
+                       offload_evidence="llvm-target-kernel-v18")
         for calls, rows in (([1, 2], [first, other]), ([2], [other])):
             path.write_text("".join(json.dumps(row) + "\n" for row in [start, *rows, end]))
             report = check_public_calls((DEFAULT_REFERENCE, second), path, "omp", token, 0, 0, calls)

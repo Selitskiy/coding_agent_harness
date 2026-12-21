@@ -3,11 +3,12 @@ import copy
 import itertools
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 from agent_harness.cli import _task_outcome, render_result
-from agent_harness.fidelity import attach_fidelity
+from agent_harness.fidelity import attach_fidelity, public_cell_feedback
 from agent_harness.holdout import resolve_holdout
 from agent_harness.runner import _task_status, execute
 from agent_harness.validation import resolve_validation, run_validation
@@ -19,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def measurement(index, count, error=0):
     return dict(call_index=index, status="passed", expected_cells=count, actual_cells=count,
                 matched_cells=count, maximum_absolute_error=error, absolute_tolerance=0.01,
-                inputs_match=True, target_submits=3)
+                inputs_match=True, target_submits=3, offload_status="verified",
+                execution_status="passed", numerical_status="passed", capture_status="complete")
 
 
 def result_for(public, private):
@@ -98,6 +100,23 @@ class FidelityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least one"):
             execute(config, exp, ROOT / "configs", dry_run=True)
 
+    def test_public_feedback_distinguishes_missing_zero_and_unmatched_cells(self):
+        result = result_for([1, 2], [1, 2])
+        rows = result["validation"]["numerical_validation"]["backends"]["omp"]["calls"]
+        rows[0].update(status="failed", actual_cells=0, matched_cells=0)
+        rows[1].update(status="failed", actual_cells=78, matched_cells=72)
+        attach_fidelity(result, [1, 2], [1, 2])
+        text = "\n".join(public_cell_feedback(result))
+        self.assertIn("Public call 1 OpenMP FAILED | actual cells 0, expected 46", text)
+        self.assertIn("Public call 2 OpenMP FAILED | actual cells 78, expected 79, matching IDs 72", text)
+        self.assertIn("Public call 2 CUDA PASSED | actual cells 79, expected 79", text)
+        self.assertNotIn("Private", text)
+        rows[1].pop("actual_cells")
+        attach_fidelity(result, [2], [1])
+        text = "\n".join(public_cell_feedback(result))
+        self.assertNotIn("call 1", text)
+        self.assertIn("actual cells unavailable, expected 79", text)
+
     def test_success_exit_alone_cannot_satisfy_required_calls(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -110,6 +129,38 @@ class FidelityTests(unittest.TestCase):
             self.assertEqual(report["exit_code"], 0)
             self.assertEqual(report["status"], "failed")
             self.assertTrue(all(t["status"] == "failed" for t in report["fidelity_tests"].values()))
+
+    def test_source_failure_retries_even_with_passing_public_calls_and_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "FCS-GPU-Cuda"
+            project.mkdir()
+            (project / "CMakeFiles").mkdir()
+            (project / "data-link").symlink_to(base / "missing")
+            report = result_for([1], [])["validation"]["numerical_validation"]
+            report["fidelity_calls"] = [1]
+            validator = base / "fastcalo.sh"
+            validator.write_text('cat > "$AGENT_HARNESS_VALIDATION_DIR/fastcalo-result.json" <<\'EOF\'\n'
+                                 + json.dumps(report) + '\nEOF\n')
+            prompt = base / "prompt.txt"
+            prompt.write_text("Test the conversion")
+            experiment = {"name": "task", "agent": "test", "prompt_file": str(prompt),
+                          "successful_marker": "DONE", "continue_prompt_file": str(prompt),
+                          "max_continue_loops": 1,
+                          "validation": {"command": ["/bin/bash", str(validator)], "fidelity_calls": [1]}}
+            config = {"defaults": {"cwd": str(base), "results_dir": str(base / "results")},
+                      "agents": {"test": {"kind": "generic", "command": [sys.executable, "-c", "print('DONE')"]}}}
+            result = execute(config, experiment, base)
+            self.assertEqual(result["continue_loops"], 1)
+            self.assertEqual(result["validation"]["status"], "passed")
+            self.assertEqual(result["status"], "validation_failed")
+            self.assertEqual(result["task_status"], "failed")
+            text = Path(result["run_dir"], "continue-1/continuation_prompt.txt").read_text()
+            self.assertIn("Source integrity failed", text)
+            self.assertIn("CMakeFiles", text)
+            self.assertIn("data-link", text)
+            self.assertIn("Public call 1 OpenMP PASSED | actual cells 46, expected 46", text)
+            self.assertNotIn("Public call 2", text)
 
 
 if __name__ == "__main__":

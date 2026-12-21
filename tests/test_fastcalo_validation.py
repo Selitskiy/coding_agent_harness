@@ -56,8 +56,10 @@ assert os.environ.get('VALIDATOR_ROOT_READY') == '1'
 if event == 'configure':
     cache = build / 'CMakeCache.txt'
     contents = cache.read_text()
-    for name in ('ENABLE_GPU', 'ENABLE_OMPGPU'):
+    for name in ('ENABLE_GPU', 'ENABLE_OMPGPU', 'RNDGEN_CPU'):
         value = next(arg.split('=', 1)[1] for arg in args if arg.startswith('-D' + name + '='))
+        if name == 'RNDGEN_CPU' and os.environ.get('VALIDATOR_CPU_RNG') == mode:
+            value = 'ON'
         contents = '\\n'.join(line for line in contents.splitlines() if not line.startswith(name + ':'))
         contents += '\\n' + name + ':BOOL=' + value + '\\n'
     cache.write_text(contents)
@@ -101,13 +103,17 @@ if os.environ.get('VALIDATOR_NO_CELLS') != mode:
     records = [dict(type='capture_start', schema_version=2 if '2' in calls else 1,
                     backend=mode, token=token, pid=os.getpid())]
     if '1' in calls:
-        records.append(dict(type='cells', call_index=0, calo_sample=1, pdg_id=11, nhits=1220, count=len(cells), cells=cells))
+        records.append(dict(type='cells', call_index=0, calo_sample=1, pdg_id=11, nhits=1220, count=len(cells), cells=cells,
+                            device_copy=True, target_submits=2, target_devices=[0],
+                            offload_evidence='cuda-launch-kernel' if mode=='cuda' else 'llvm-target-kernel-v18' ))
     if '2' in calls and os.environ.get('VALIDATOR_MISSING_SECOND') != mode:
         second = pathlib.Path(os.environ['VALIDATOR_REFERENCE']).with_name('fastcalo_reference_seed42_call2.json')
         cells = json.loads(second.read_text())['cells']
         if os.environ.get('VALIDATOR_BAD_SECOND') == mode:
             cells[0]['energy'] += 1
-        records.append(dict(type='cells', call_index=1, calo_sample=2, pdg_id=11, nhits=4944, count=len(cells), cells=cells))
+        records.append(dict(type='cells', call_index=1, calo_sample=2, pdg_id=11, nhits=4944, count=len(cells), cells=cells,
+                            device_copy=True, target_submits=2, target_devices=[0],
+                            offload_evidence='cuda-launch-kernel' if mode=='cuda' else 'llvm-target-kernel-v18' ))
     records.append(dict(type='capture_end', token=token, calls=2, returned_calls=2))
     if os.environ.get('VALIDATOR_NO_FOOTER') == mode:
         records.pop()
@@ -259,11 +265,13 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
             if event["event"] == "configure":
                 self.assertIn(f"-DENABLE_GPU={'ON' if mode == 'cuda' else 'OFF'}", event["argv"])
                 self.assertIn(f"-DENABLE_OMPGPU={'ON' if mode == 'omp' else 'OFF'}", event["argv"])
+                self.assertIn("-DRNDGEN_CPU=OFF", event["argv"])
+                self.assertIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", event["argv"])
                 for flag in ("-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared", "-DCUDA_USE_STATIC_CUDA_RUNTIME=OFF"):
                     self.assertEqual(flag in event["argv"], mode == "cuda")
             elif event["event"] == "run":
                 self.assertEqual(event["argv"], ["--nEvents", "1", "--seed", "42", "--debug", "1",
-                                                 "--pdgId", "11", "--energy", "65536", "--etaMin", "0.2"])
+                                                 "--pdgId", "11", "--energy", "65536", "--etaMin", "0.2", "--output="])
                 self.assertEqual(event["cwd"], str(self.project / f"build_{mode}"))
                 self.assertEqual(event["offload"], "MANDATORY" if mode == "omp" else None)
                 self.assertEqual(event["cuda_only"], "1" if mode == "cuda" else None)
@@ -271,6 +279,39 @@ if os.environ.get('VALIDATOR_SLEEP') == mode:
                 self.assertIsNone(event["offload"])
         self.assertIn("diagnostic-cuda", result.stdout + result.stderr)
         self.assertIn("diagnostic-omp", result.stdout + result.stderr)
+
+    def test_cpu_rng_override_blocks_the_affected_backend(self):
+        validation = self.managed_validation(VALIDATOR_CPU_RNG="omp")
+        self.assertEqual(validation["status"], "failed")
+        self.assertIn("RNDGEN_CPU=OFF", validation["error"])
+        backends = validation["numerical_validation"]["backends"]
+        self.assertEqual(backends["cuda"]["status"], "passed")
+        self.assertEqual(backends["omp"]["failure_stage"], "configure")
+        self.assertFalse(backends["omp"]["execution_started"])
+        self.assertEqual(backends["omp"]["build_configuration"]["rndgen_cpu"], "ON")
+
+    def test_validation_records_effective_flags_on_numerical_failure(self):
+        build = self.project / "build_omp"
+        with (build / "CMakeCache.txt").open("a") as stream:
+            stream.write("CMAKE_BUILD_TYPE:STRING=RelWithDebInfo\nCMAKE_CXX_FLAGS_RELWITHDEBINFO:STRING=-O2 -g -DNDEBUG\n")
+        (build / "compile_commands.json").write_text(json.dumps([{
+            "file": str(self.source / "FastCaloGpu/src/CaloGpuGeneral_omp.cxx"),
+            "command": "clang++ -O2 -DNDEBUG -fopenmp --offload-arch=sm_86 -DAPI_KEY=private-value -O0 -c x.cxx"
+        }]))
+        validation = self.managed_validation(VALIDATOR_SEVEN_CELLS="omp")
+        self.assertEqual(validation["status"], "failed")
+        backends = validation["numerical_validation"]["backends"]
+        self.assertEqual(backends["cuda"]["build_configuration"]["coverage"], "cache")
+        settings = backends["omp"]["build_configuration"]
+        self.assertEqual(settings["coverage"], "compile_commands")
+        self.assertEqual(settings["rndgen_cpu"], "OFF")
+        self.assertEqual(settings["build_type"], "RelWithDebInfo")
+        self.assertEqual(settings["cxx"]["optimization"], "-O2")
+        unit = settings["translation_units"]["CaloGpuGeneral_omp.cxx"]
+        self.assertIn("-fopenmp", unit["flags"])
+        self.assertIn("--offload-arch=sm_86", unit["flags"])
+        self.assertEqual(unit["optimization"], "-O0")
+        self.assertNotIn("private-value", json.dumps(validation))
 
     def test_harness_frozen_reference_is_used_and_reported(self):
         frozen = self.root / "frozen-reference.json"

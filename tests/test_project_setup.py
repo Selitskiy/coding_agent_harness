@@ -270,7 +270,7 @@ class ProjectSetupTests(unittest.TestCase):
         self.sandbox.mkdir()
         (self.sandbox / "stale.txt").write_text("old")
 
-        def fail_extraction(archive_path, destination):
+        def fail_extraction(archive_path, destination, deadline=None):
             self.assertEqual(list(self.sandbox.iterdir()), [])
             self.assertFalse(archive_path.is_relative_to(self.sandbox))
             self.assertEqual(destination, self.sandbox)

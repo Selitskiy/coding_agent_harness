@@ -27,7 +27,7 @@ class OpenCodeBackgroundWaitTimeout(subprocess.TimeoutExpired):
         self.jobs = jobs
 
 
-def wait_for_opencode(proc: subprocess.Popen, stdout_path: Path, *, timeout: int,
+def wait_for_opencode(proc: subprocess.Popen, stdout_path: Path, *, timeout: float,
                       background_timeout: int, session_id: str | None = None) -> int:
     """Watch appended JSONL while preserving the original stdout file.
 
