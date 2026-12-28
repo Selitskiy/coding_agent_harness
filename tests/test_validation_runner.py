@@ -56,6 +56,55 @@ class ValidationRunnerTests(unittest.TestCase):
             stream.addfile(info, io.BytesIO(payload))
         self.experiment.update(initial_project_tarball=str(archive), sandbox_dir=str(self.workspace))
 
+    def test_comparison_alternates_pairs_and_resets_archive(self):
+        self.add_archive()
+        other = self.root / "other.txt"
+        other.write_text("alternate")
+        self.agent.write_text("""import sys, json
+from pathlib import Path
+source = Path('project/file.txt')
+assert source.read_text() == 'seed\\n'
+source.write_text(sys.stdin.read())
+print(json.dumps({'result':'All Tests Complete'}))
+""")
+        path = self.root / "comparison.json"
+        path.write_text(json.dumps(self.config))
+        args = ["--config", str(path), "--compare-prompt-file", str(other), "--repeat", "2",
+                "--skip-process-cleanup"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 0)
+        reports = list((self.root / "results").glob("*/prompt-comparison.json"))
+        self.assertEqual(len(reports), 4)
+        runs = max((json.loads(p.read_text())["runs"] for p in reports), key=len)
+        self.assertEqual([(r["pair"], r["variant"]) for r in runs],
+                         [(1, "configured"), (1, "alternate"), (2, "alternate"), (2, "configured")])
+        self.assertEqual(len({r["group"] for r in runs}), 1)
+        self.assertEqual(len({r["initial_prompt_sha256"] for r in runs}), 2)
+        self.assertEqual(len({r["archive_sha256"] for r in runs}), 1)
+        for row in runs:
+            metadata = json.loads(Path(row["run_dir"], "metadata.json").read_text())
+            self.assertEqual(row["initial_prompt_sha256"], metadata["prompt_sha256"])
+            self.assertEqual(metadata["prompt_comparison"]["pair"], row["pair"])
+            self.assertEqual(metadata["task_status"], "passed")
+
+    def test_bad_invocation_limit_rejected_and_shorter_development_budget_wins(self):
+        for bad in (0, -1, True, 1.5, "1"):
+            self.experiment.update(invocation_timeout_seconds=bad)
+            with self.assertRaisesRegex(ValueError, "invocation_timeout_seconds"):
+                self.run_task()
+        self.experiment.update(invocation_timeout_seconds=10, final_validation_reserve_seconds=4)
+        result = self.run_task()
+        self.assertLessEqual(result["effective_timeout_seconds"], 1)
+
+    def test_protocol_error_requires_independent_recovery_for_conditional_success(self):
+        self.agent.write_text("import json; print(json.dumps({'result':'All Tests Complete\\n</tool_call>'}))")
+        self.experiment["max_continue_loops"] = 2
+        result = self.run_task()
+        self.assertEqual(result["status"], "protocol_error")
+        self.assertEqual(result["continue_loops"], 0)
+        self.assertEqual(result["validation"]["trigger"], "after_agent_protocol_error")
+        self.assertEqual(result["task_status"], "conditional_success")
+
     def test_configured_repeats_restore_project_validate_and_save_separate_reports(self):
         self.add_archive()
         self.experiment["repeat"] = 2

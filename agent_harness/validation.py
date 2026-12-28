@@ -11,11 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import resolve_args, resolve_path
+from .fastcalo_validation import classify_failure
 from .fidelity import call_numbers, fidelity_results
 from .launch import describe_launch, redact_configuration
 from .processes import ownership_environment, track_process
 from .run_deadline import RUN_TIMEOUT_REASON, RunDeadline, RunTimeout
 from .numerical_summary import attach_validation_summary
+
+
+DEFAULT_SIMULATION_TIMEOUT = 300
+
+
+class SimulationTimeout(TimeoutError):
+    """One simulation exhausted its allowance while the stage still has time."""
 
 
 @dataclass
@@ -26,6 +34,7 @@ class ValidationSpec:
     timeout_seconds: int
     execution_environment: object | None = None
     fastcalo_toolchain: Path | None = None
+    simulation_timeout_seconds: int = DEFAULT_SIMULATION_TIMEOUT
 
     @property
     def fidelity_calls(self):
@@ -40,7 +49,8 @@ def resolve_validation(exp: dict, base: Path, default_cwd: Path) -> ValidationSp
     value = exp["validation"]
     if not isinstance(value, dict):
         raise ValueError("validation must be an object")
-    unknown = set(value) - {"command", "cwd", "env", "timeout_seconds", "fidelity_calls", "fastcalo_toolchain"}
+    unknown = set(value) - {"command", "cwd", "env", "timeout_seconds", "fidelity_calls", "fastcalo_toolchain",
+                            "simulation_timeout_seconds"}
     if unknown:
         raise ValueError("Unknown validation fields: " + ", ".join(sorted(map(str, unknown))))
     command = value.get("command")
@@ -62,6 +72,11 @@ def resolve_validation(exp: dict, base: Path, default_cwd: Path) -> ValidationSp
     timeout = value.get("timeout_seconds", 900)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
         raise ValueError("validation.timeout_seconds must be a positive integer")
+    simulation = value.get("simulation_timeout_seconds", DEFAULT_SIMULATION_TIMEOUT)
+    if type(simulation) is not int or simulation < 1:
+        raise ValueError("validation.simulation_timeout_seconds must be a positive integer")
+    if "simulation_timeout_seconds" in value and not profile:
+        raise ValueError("validation.simulation_timeout_seconds requires fastcalo_toolchain")
     configured_env = value.get("env", {})
     if not isinstance(configured_env, dict):
         raise ValueError("validation.env must be an object")
@@ -85,7 +100,8 @@ def resolve_validation(exp: dict, base: Path, default_cwd: Path) -> ValidationSp
         env["AGENT_HARNESS_PUBLIC_CALLS"] = ",".join(map(str, calls))
     return ValidationSpec(command=command,
                           cwd=resolve_path(cwd, base) if cwd is not None else Path(default_cwd).resolve(),
-                          env=env, timeout_seconds=timeout, fastcalo_toolchain=profile)
+                          env=env, timeout_seconds=timeout, fastcalo_toolchain=profile,
+                          simulation_timeout_seconds=simulation)
 
 
 def validation_protected_paths(spec: ValidationSpec) -> list[Path]:
@@ -122,6 +138,7 @@ def describe_validation(spec: ValidationSpec) -> dict:
     """Describe a planned validator without touching its working directory or logs."""
     if spec.fastcalo_toolchain:
         return {"status": "planned", "mode": "managed_fastcalo", "timeout_seconds": spec.timeout_seconds,
+                "simulation_timeout_seconds": spec.simulation_timeout_seconds,
                 "fastcalo_toolchain": str(spec.fastcalo_toolchain), "fidelity_calls": spec.fidelity_calls,
                 "argv_redacted": spec.command, "cwd": str(spec.cwd), "clean_builds": True}
     env = _environment(spec)
@@ -151,6 +168,41 @@ def _stop_process_group(proc: subprocess.Popen) -> None:
     except ProcessLookupError:
         pass
     proc.wait()
+
+
+def wait_for_worker(proc, environment, remaining, report, label, *, simulation_limit=None):
+    """Track and reap a managed FastCalo worker, including on timeout or interruption."""
+    started = time.monotonic()
+    phase = report.setdefault("phases", {})[label] = {}
+    try:
+        track_process(proc)
+        if environment is not None:
+            environment.track(proc)
+        budget = remaining()
+        limited = simulation_limit is not None and simulation_limit < budget
+        timeout = simulation_limit if limited else budget
+        phase["effective_timeout_seconds"] = timeout
+        try:
+            phase["exit_code"] = proc.wait(timeout=timeout)
+            return phase["exit_code"]
+        except subprocess.TimeoutExpired:
+            phase["timed_out"] = True
+            remaining()  # Preserve the outer run/stage timeout when it expired first.
+            if limited:
+                raise SimulationTimeout(f"{label} timed out after {timeout} seconds") from None
+            raise TimeoutError(f"{label} exceeded the remaining validation budget") from None
+    finally:
+        cleanup = time.monotonic()
+        phase["duration_seconds"] = round(cleanup - started, 3)
+        try:
+            _stop_process_group(proc)
+        except OSError as exc:
+            report["process_cleanup"] = {"status": "failed", "error": str(exc)}
+            raise
+        else:
+            report["process_cleanup"] = {"status": "completed"}
+        finally:
+            phase["cleanup_seconds"] = round(time.monotonic() - cleanup, 3)
 
 
 def _public_preparation_errors(result: dict) -> None:
@@ -199,6 +251,21 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
     result.update(stdout_file=str(stdout_file), stderr_file=str(stderr_file), exit_code=None)
     started = time.monotonic()
     proc = None
+
+    def cleanup():
+        if proc is None or "process_cleanup" in result:
+            return
+        before = time.monotonic()
+        try:
+            _stop_process_group(proc)
+        except OSError as exc:
+            result["process_cleanup"] = {"status": "failed", "error": redact_configuration(str(exc), env)}
+            if result["status"] == "passed":
+                result.update(status="failed", error="Validator process cleanup failed")
+        else:
+            result["process_cleanup"] = {"status": "completed"}
+        result["process_cleanup"]["duration_seconds"] = round(time.monotonic() - before, 3)
+
     try:
         if deadline:
             deadline.check()
@@ -227,31 +294,23 @@ def run_validation(spec: ValidationSpec, attempt_dir: Path, *, trigger: str | No
                 code = proc.wait(timeout=timeout)
                 result["status"] = "passed" if code == 0 else "failed"
                 if isolation is not None or env.get("AGENT_HARNESS_STATE_CAPTURE") == "1":
-                    _stop_process_group(proc)
+                    cleanup()
             except subprocess.TimeoutExpired:
                 if remaining <= spec.timeout_seconds:
                     raise RunTimeout() from None
                 result.update(status="timeout", error=f"Validation timed out after {spec.timeout_seconds} seconds")
-                _stop_process_group(proc)
+                cleanup()
     except RunTimeout:
         result.update(status="timeout" if proc is not None else "not_run",
                       timeout_scope="run", reason=RUN_TIMEOUT_REASON)
-        if proc is not None:
-            try:
-                _stop_process_group(proc)
-            except OSError as exc:
-                result["process_cleanup"] = {"status": "failed", "error": redact_configuration(str(exc), env)}
-            else:
-                result["process_cleanup"] = {"status": "completed"}
+        cleanup()
     except KeyboardInterrupt:
         result.update(status="interrupted", error="Validation interrupted")
-        if proc is not None:
-            _stop_process_group(proc)
+        cleanup()
     except (OSError, ValueError) as exc:
         error = redact_configuration({"error": f"{type(exc).__name__}: {exc}"}, env)["error"]
         result.update(status="launch_error", error=error)
-        if proc is not None:
-            _stop_process_group(proc)
+        cleanup()
     result.update(exit_code=proc.returncode if proc is not None else None,
                   duration_seconds=round(time.monotonic() - started, 3))
     numerical_file = directory / "fastcalo-result.json"
@@ -275,6 +334,7 @@ def finish_validation(spec, directory, result, env):
                 or any(test["enabled"] and test["status"] != "passed" for test in result["fidelity_tests"].values())):
             result.update(status="failed", error="Missing or failed required public fidelity checks")
         _public_preparation_errors(result)
+        classify_failure(result, [report])
     attach_validation_summary(result)
     try:
         (directory / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")

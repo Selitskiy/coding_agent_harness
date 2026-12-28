@@ -10,7 +10,19 @@ End with a final report specifying:
 
 Do not present a preliminary investigation as a completed task.
 If execution is blocked or unfinished, explicitly report that.
-When the whole task is finished successfully (both CUDA and OpenMP builds and tests), conclude output with a code phrase "All Tests Complete".
+
+When both CUDA and OpenMP builds and all required local tests
+have passed, end your final response with the following line
+exactly as written.
+
+All Tests Complete
+
+This marker confirms successful completion of your local work.
+The harness performs independent validation after your invocation
+ends. You do not need to wait for its verdict.
+
+If any required local test fails, remains unverified, or cannot
+be executed, omit the marker and report the remaining issues.
 
 Use the tools actually exposed by your agent. Use resolved absolute
 executable paths when invoking the toolchain.

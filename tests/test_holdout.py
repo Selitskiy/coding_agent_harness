@@ -56,12 +56,13 @@ class NumericalTests(unittest.TestCase):
         report = self.compare(incomplete, process_exit=139, execution_stage="root_shutdown")
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["numerical_status"], "passed")
+        self.assertEqual(report["failure_category"], "execution_failure")
         self.assertEqual(report["maximum_absolute_error"], 0)
         for row in report["calls"]:
             self.assertEqual(row["failure_stage"], "root_shutdown")
             self.assertEqual(row["capture_status"], "incomplete")
             self.assertEqual(row["status"], "failed")
-        self.assertEqual(self.compare(incomplete)["status"], "failed")
+        self.assertEqual(self.compare(incomplete)["failure_category"], "capture_failure")
         with self.assertRaises(ValueError):
             read_all(raw(incomplete), "omp", TOKEN)
         incomplete[0]["token"] = "c" * 32
@@ -73,6 +74,9 @@ class NumericalTests(unittest.TestCase):
         report = self.compare(rows)
         self.assertEqual(report["status"], "failed")
         self.assertAlmostEqual(report["maximum_absolute_error"], .02)
+        self.assertEqual(report["failure_category"], "numerical_failure")
+        self.assertEqual(report["calls"][1]["failure_category"], "numerical_failure")
+        self.assertNotIn("failure_category", report["calls"][0])
         self.assertEqual([r["status"] for r in report["calls"]], ["passed", "failed"])
 
     def test_each_private_call_can_be_selected_independently(self):
@@ -94,6 +98,7 @@ class NumericalTests(unittest.TestCase):
         self.assertEqual(report["calls"][0]["maximum_absolute_error"], 0)
         self.assertEqual(report["calls"][0]["numerical_status"], "passed")
         self.assertEqual(report["calls"][0]["offload_status"], "unverified")
+        self.assertEqual(report["failure_category"], "offload_failure")
         rows = capture("omp")
         rows.pop(2)
         rows[-1].update(calls=1, returned_calls=1)
@@ -118,6 +123,8 @@ class NumericalTests(unittest.TestCase):
                 report = self.compare(rows)
                 self.assertEqual(report["status"], "failed")
                 self.assertFalse(report["calls"][0]["inputs_match"])
+                self.assertEqual(report["failure_category"], "input_mismatch")
+                self.assertEqual(report["numerical_status"], "unavailable")
 
     def test_missing_or_extra_call_fails(self):
         rows = capture("omp")
@@ -127,6 +134,15 @@ class NumericalTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["coverage"], "partial")
         self.assertEqual(report["missing_cells"], 1)
+
+    def test_malformed_first_map_does_not_invalidate_second_measurement(self):
+        rows = capture("omp")
+        rows[1]["count"] += 1
+        report = self.compare(rows)
+        self.assertEqual(report["failure_category"], "capture_failure")
+        self.assertEqual(report["calls"][0]["capture_status"], "invalid")
+        self.assertEqual(report["calls"][1]["capture_status"], "complete")
+        self.assertEqual(report["calls"][1]["status"], "passed")
 
     def test_nonzero_exit_fails_with_correct_numerical_output(self):
         self.assertEqual(self.compare(capture("omp"), process_exit=1)["status"], "failed")
@@ -339,6 +355,22 @@ else:
         self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
         self.publish()
 
+    def test_verified_public_success_without_marker_goes_straight_to_private(self):
+        self.managed_public()
+        self.agent.write_text("print('still no marker')")
+        result = self.run_experiment()
+        self.assertFalse(result["successful_marker_found"])
+        self.assertEqual(result["continue_loops"], 0)
+        self.assertEqual(result["source_integrity"]["status"], "passed")
+        self.assertEqual(result["validation"]["status"], "passed")
+        self.assertEqual(result["holdout_validation"]["status"], "passed")
+        self.assertEqual(result["task_status"], "passed")
+        progress = result["attempts"][0]["public_progress"]
+        self.assertGreater(progress["first_public_pass_seconds"], 0)
+        self.assertLess(progress["first_public_pass_seconds"], result["duration_seconds"])
+        self.assertEqual(len(progress["measurements"]), 4)
+        self.assertIn("First passing public validation", render_result("test", result))
+
     def test_managed_fresh_builds_regression_and_final_private_binding(self):
         self.managed_public()
         self.agent.write_text("""from pathlib import Path
@@ -365,6 +397,34 @@ print('DONE')
         self.assertIn("numerical=passed, execution=failed, capture=incomplete", prompt)
         self.assertNotIn("99173", prompt)
         self.assertIn("Public regression", render_result("test", result))
+
+    def test_simulation_deadline_is_per_backend_and_independent_of_build(self):
+        self.managed_public()
+        self.exp.update(max_continue_loops=0)
+        self.exp["validation"]["simulation_timeout_seconds"] = 1
+        self.exp["holdout_validation"]["simulation_timeout_seconds"] = 1
+        self.worker.write_text(self.worker.read_text().replace("if c['action']=='build':",
+            "if c['action']=='run' and c['backend']=='omp':\n    import time; time.sleep(60)\n"
+            "if c['action']=='build':"))
+        self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
+        self.publish()
+        result = self.run_experiment()
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["cuda_baseline"]["phases"]["cuda_simulation"]["effective_timeout_seconds"], 1)
+        for stage in ("validation", "holdout_validation"):
+            report = result[stage]
+            self.assertEqual(report["status"], "timeout", report.get("reason"))
+            self.assertEqual(report["timeout_scope"], "simulation")
+            self.assertEqual(report["failure_category"], "timeout")
+            self.assertEqual(report["process_cleanup"]["status"], "completed")
+            self.assertEqual(report["phases"]["omp_simulation"]["effective_timeout_seconds"], 1)
+            self.assertTrue(report["phases"]["omp_simulation"]["timed_out"])
+            self.assertGreater(report["phases"]["omp_build"]["effective_timeout_seconds"], 1)
+        backends = result["validation"]["numerical_validation"]["backends"]
+        self.assertEqual(backends["cuda"]["status"], "passed")
+        self.assertTrue(backends["omp"]["execution_started"])
+        self.assertGreaterEqual(result["timings"]["simulation_seconds"], 2)
+        self.assertGreater(result["timings"]["build_seconds"], 0)
 
     def test_managed_baseline_cache_and_dependency_change(self):
         self.managed_public()
@@ -405,6 +465,7 @@ print('DONE')
             result = self.run_experiment()
         self.assertEqual(result["validation"]["status"], "passed")
         self.assertEqual(result["holdout_validation"]["failure_stage"], "source_freeze")
+        self.assertEqual(result["holdout_validation"]["failure_category"], "input_mismatch")
         self.assertFalse(result["holdout_validation"]["execution_started"])
         self.assertEqual(result["task_status"], "failed")
 
@@ -417,6 +478,7 @@ print('DONE')
         result = self.run_experiment()
         self.assertEqual(result["cuda_baseline"]["status"], "failed", result.get("launch_error"))
         self.assertTrue(result["cuda_baseline"]["infrastructure_failure"])
+        self.assertEqual(result["cuda_baseline"]["failure_category"], "infrastructure_failure")
         self.assertFalse((self.workspace / "launched").exists())
         self.assertEqual(result["task_status"], "failed")
         self.assertEqual(result["holdout_validation"]["status"], "not_run")
@@ -474,6 +536,7 @@ print("DONE")
         self.assertEqual(result["process_cleanup"]["status"], "completed")
         self.assertEqual(result["holdout_validation"]["status"], "not_run")
         self.assertEqual(result["holdout_validation"]["reason"], result["timeout_reason"])
+        self.assertEqual(result["holdout_validation"]["failure_category"], "timeout")
         self.assertIn("Private benchmark: NOT RUN", render_result("fixture", result))
 
     def test_private_build_and_execution_share_the_remaining_run_budget(self):
@@ -566,6 +629,7 @@ print("DONE")
         result = self.run_experiment()
         private = result["holdout_validation"]
         self.assertEqual(private["failure_stage"], "build")
+        self.assertEqual(private["failure_category"], "execution_failure")
         self.assertFalse(private["execution_started"])
         self.assertEqual(result["task_status"], "failed")
         self.assertEqual(result["fidelity_tests"]["private_call_1"]["status"], "disabled")
@@ -578,9 +642,29 @@ print("DONE")
         result = self.run_experiment()
         private = result["holdout_validation"]
         self.assertEqual(private["failure_stage"], "capture")
+        self.assertEqual(private["failure_category"], "capture_failure")
         self.assertTrue(private["execution_started"])
         self.assertEqual(result["task_status"], "failed")
         self.assertIn("Private call 1: FAILED — no valid measurement", render_result("fixture", result))
+
+    def test_observer_abort_is_a_capture_failure_in_cli_and_saved_reports(self):
+        self.worker.write_text(self.worker.read_text().replace("    rows=json.loads(",
+            "    print('FastCalo holdout capture failed: ambiguous kernel invocation', file=sys.stderr)\n"
+            "    raise SystemExit(86)\n    rows=json.loads("))
+        self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
+        self.publish()
+        result = self.run_experiment()
+        private = result["holdout_validation"]
+        self.assertEqual(private["exit_code"], 86)
+        self.assertEqual(private["status"], "failed")
+        self.assertEqual(private["failure_stage"], "capture")
+        self.assertEqual(private["failure_category"], "capture_failure")
+        self.assertEqual(private["numerical_status"], "unavailable")
+        self.assertIsNone(private["maximum_absolute_error"])
+        self.assertEqual(json.loads(Path(private["report_file"]).read_text()), private)
+        self.assertEqual(result["fidelity_tests"]["private_call_1"]["failure_category"], "capture_failure")
+        self.assertIn("capture_failure (numerical=unavailable)", render_result("fixture", result))
+        self.assertEqual(result["task_status"], "failed")
 
     def test_private_only_selection_ignores_disabled_mismatch_and_records_both_slots(self):
         self.exp["validation"] = {"command":["fastcalo.sh"], "fidelity_calls":[]}

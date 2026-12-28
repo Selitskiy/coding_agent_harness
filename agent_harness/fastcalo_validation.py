@@ -149,7 +149,7 @@ def write_json(path, value):
         Path(temporary).unlink(missing_ok=True)
 
 
-def execution_stage(*logs):
+def execution_stage(*logs, process_exit=None):
     """A diagnostic hint only. Submitted log text cannot change any verdict."""
     for path in logs:
         try:
@@ -158,6 +158,11 @@ def execution_stage(*logs):
             with Path(path).open("rb") as stream:
                 stream.seek(max(0, os.fstat(stream.fileno()).st_size - 512 * 1024))
                 tail = stream.read(512 * 1024)
+            if process_exit == 86:
+                if b"FastCalo holdout capture failed: changed forwarded simulation input" in tail:
+                    return "input"
+                if b"FastCalo holdout capture failed:" in tail or b"FastCalo capture failed:" in tail:
+                    return "capture"
             if b"TROOT::EndOfProcessCleanups" in tail and (
                     b"TFile::Close" in tail or b"TFile::WriteStreamerInfo" in tail):
                 return "root_shutdown"
@@ -166,7 +171,40 @@ def execution_stage(*logs):
     return "execution"
 
 
-def check_capture(reference_path, capture_path, backend, token, process_exit=0, log_exit=0, *, call_index=0):
+def classify_failure(report, children=()):
+    """Label an existing failure. Diagnostic categories never determine acceptance or retries."""
+    if report.get("status") in ("passed", "planned", "disabled"):
+        return report
+    stage = report.get("failure_stage")
+    categories = {child["failure_category"] for child in children
+                  if isinstance(child, dict) and isinstance(child.get("failure_category"), str)}
+    if report.get("status") == "timeout" or report.get("timeout_scope") or "timeout" in categories:
+        category = "timeout"
+    elif (report.get("infrastructure_failure") or report.get("status") == "launch_error"
+          or stage in ("preparation", "root_setup", "validation_inputs", "integrity", "reference")):
+        category = "infrastructure_failure"
+    elif stage in ("input", "source_freeze"):
+        category = "input_mismatch"
+    elif stage == "capture":
+        category = "capture_failure"
+    elif stage in ("execution", "root_shutdown", "build", "configure") or report.get("status") == "interrupted":
+        category = "execution_failure"
+    elif stage == "offload":
+        category = "offload_failure"
+    elif report.get("numerical_status") == "failed":
+        category = "numerical_failure"
+    else:
+        category = next((value for value in ("execution_failure", "capture_failure", "input_mismatch",
+                                              "offload_failure", "numerical_failure", "infrastructure_failure")
+                         if value in categories), "capture_failure")
+    report["failure_category"] = category
+    if category in ("capture_failure", "input_mismatch"):
+        report["numerical_status"] = "unavailable"
+    return report
+
+
+def check_capture(reference_path, capture_path, backend, token, process_exit=0, log_exit=0, *,
+                  call_index=0, shell_timeout=False):
     report = {"schema_version": 1, "kind": "fastcalo_cell_energy", "backend": backend,
               "status": "failed", "capture_file": str(capture_path), "process_exit_code": process_exit,
               "execution_status": "passed" if process_exit == 0 else "failed",
@@ -175,7 +213,10 @@ def check_capture(reference_path, capture_path, backend, token, process_exit=0, 
     errors = report["errors"]
     if process_exit != 0:
         errors.append(f"{backend} simulation exited with status {process_exit}")
-        report["failure_stage"] = execution_stage(Path(capture_path).with_name(backend + ".log"))
+        report["failure_stage"] = execution_stage(Path(capture_path).with_name(backend + ".log"),
+                                                  process_exit=process_exit)
+        if shell_timeout and process_exit == 124:  # GNU timeout in the shell validator
+            report["timeout_scope"] = "simulation"
     if log_exit != 0:
         errors.append(f"could not capture {backend} simulation output")
     try:
@@ -192,7 +233,11 @@ def check_capture(reference_path, capture_path, backend, token, process_exit=0, 
         raw_capture = capture.read_bytes()
         report["capture_sha256"] = hashlib.sha256(raw_capture).hexdigest()
         actual, result, end = _read_capture(raw_capture, backend, token, call_index, diagnostics=True)
-        _check_context(result, call_index)
+        try:
+            _check_context(result, call_index)
+        except ValueError:
+            report["inputs_match"] = False
+            raise
         report["capture_status"] = "complete" if end else "incomplete"
         if not end:
             errors.append("Missing capture finalization")
@@ -226,16 +271,18 @@ def check_capture(reference_path, capture_path, backend, token, process_exit=0, 
     except (OSError, ValueError, KeyError, TypeError, InvalidOperation, OverflowError, RecursionError) as exc:
         errors.append(f"Invalid numerical output: {exc}")
     if errors and "failure_stage" not in report:
-        report["failure_stage"] = ("capture" if log_exit or report["capture_status"] != "complete" else
+        report["failure_stage"] = ("reference" if "reference_sha256" not in report else
+                                   "input" if report.get("inputs_match") is False else
+                                   "capture" if log_exit or report["capture_status"] != "complete" else
                                    "offload" if report["offload_status"] != "verified" else "comparison")
     if not errors:
         report["status"] = "passed"
-    return report
+    return classify_failure(report)
 
 
-def check_public_calls(references, capture, backend, token, process_exit, log_exit, calls):
+def check_public_calls(references, capture, backend, token, process_exit, log_exit, calls, *, shell_timeout=False):
     rows = [check_capture(references[n - 1], capture, backend, token, process_exit, log_exit,
-                          call_index=n - 1) for n in calls]
+                          call_index=n - 1, shell_timeout=shell_timeout) for n in calls]
     # Keep the first-call evidence in its original location for state-model readers.
     if 1 in calls:
         report = dict(rows[0])
@@ -261,8 +308,9 @@ def check_public_calls(references, capture, backend, token, process_exit, log_ex
     report["errors"] = [f"Call {r['call_index'] + 1}: {e}" for r in rows for e in r["errors"]]
     if len({r.get("capture_sha256") for r in rows}) > 1:
         report["errors"].append("Public capture changed between comparisons")
+        report["failure_stage"] = "capture"
     report["status"] = "failed" if report["errors"] else "passed"
-    return report
+    return classify_failure(report, rows)
 
 
 def _preparation_failure(directory, mode, status):
@@ -343,7 +391,7 @@ def summarize(directory, cuda_exit, omp_exit, calls=None, project_dir=None):
         if status != 0 and not path.exists():
             failure = _preparation_failure(directory, mode, status)
             if failure:
-                reports[mode] = failure
+                reports[mode] = classify_failure(failure)
                 continue
         try:
             row = json.loads(path.read_text(encoding="utf-8"))
@@ -359,13 +407,13 @@ def summarize(directory, cuda_exit, omp_exit, calls=None, project_dir=None):
         if status != 0:
             row["status"] = "failed"
             row.setdefault("errors", []).append(f"Backend validation exited with status {status}")
-        reports[mode] = row
+        reports[mode] = classify_failure(row, row["calls"] if isinstance(row.get("calls"), list) else ())
     if project_dir is not None:
         for mode, row in reports.items():
             row["build_configuration"] = build_configuration(Path(project_dir) / f"build_{mode}")
-    return {"schema_version": 1, "kind": "fastcalo_cell_energy",
+    return classify_failure({"schema_version": 1, "kind": "fastcalo_cell_energy",
             "status": "passed" if all(r.get("status") == "passed" for r in reports.values()) else "failed",
-            "artifacts_directory": str(directory), "backends": reports, "fidelity_calls": calls}
+            "artifacts_directory": str(directory), "backends": reports, "fidelity_calls": calls}, reports.values())
 
 
 def main(argv=None):
@@ -393,7 +441,7 @@ def main(argv=None):
         if calls and 2 in calls and args.second_reference is None:
             parser.error("public call 2 requires --second-reference")
         result = check_public_calls((args.reference, args.second_reference), args.capture, args.backend,
-                                    args.token, args.process_exit, args.log_exit, calls or [1])
+                                    args.token, args.process_exit, args.log_exit, calls or [1], shell_timeout=True)
     else:
         result = summarize(args.directory, args.cuda_exit, args.omp_exit, calls, args.project_dir)
     write_json(args.report, result)

@@ -22,20 +22,19 @@ def _measurement(rows, number, expected=None):
         error = None
     passed = (row.get("status") == "passed" and type(count) is int and count > 0
               and type(matched) is int and type(row.get("actual_cells")) is int
-              and count == matched == row["actual_cells"] and error is not None and error <= 0.01)
+              and count == matched == row["actual_cells"] and error is not None and error <= 0.01
+              and row.get("offload_status") == "verified" and row.get("execution_status") == "passed"
+              and row.get("capture_status") == "complete" and row.get("numerical_status") == "passed"
+              and type(row.get("target_submits")) is int and row["target_submits"] > 0)
     if expected is not None:
-        passed = (passed and count == expected and row.get("absolute_tolerance") == 0.01
-                  and row.get("offload_status") == "verified" and row.get("execution_status") == "passed"
-                  and row.get("capture_status") == "complete" and row.get("numerical_status") == "passed"
-                  and type(row.get("target_submits")) is int and row["target_submits"] > 0)
+        passed = passed and count == expected and row.get("absolute_tolerance") == 0.01
     else:
-        submits = row.get("target_submits")
-        passed = passed and row.get("inputs_match") is True and type(submits) is int and submits > 0
+        passed = passed and row.get("inputs_match") is True
     return {"status": "passed" if passed else "failed", "expected_cells": count if count is not None else expected,
             "matched_cells": matched, "actual_cells": row.get("actual_cells"),
             "maximum_absolute_error": error,
             **{key: row[key] for key in ("numerical_status", "execution_status", "capture_status",
-                                         "offload_status", "failure_stage", "target_submits") if key in row}}
+                                         "offload_status", "failure_stage", "failure_category", "target_submits") if key in row}}
 
 
 def diagnostic_detail(row):
@@ -81,12 +80,18 @@ def fidelity_results(stage, numbers, report):
                                            reason=data.get("reason"))
                 else:
                     values[backend] = _measurement(data.get("calls"), number, expected)
+                if values[backend]["status"] != "passed" and data.get("failure_category"):
+                    values[backend].setdefault("failure_category", data["failure_category"])
             row["backends"] = values
             for field in ("expected_cells", "matched_cells", "maximum_absolute_error"):
                 row[field] = values["omp"][field]
             statuses = {value["status"] for value in values.values()}
             # Preserve a real numerical failure even if the other backend never ran.
             row["status"] = next(status for status in ("failed", "not_run", "passed") if status in statuses)
+        if enabled and row["status"] != "passed" and report.get("failure_category"):
+            row.setdefault("failure_category", report["failure_category"])
+            if stage == "private" and row["status"] == "failed":
+                row.setdefault("numerical_status", "unavailable")
     return tests
 
 

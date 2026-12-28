@@ -63,6 +63,7 @@ static void simulate(Chain0_Args& a) {
  } else if(use_omp() && !std::getenv("STUB_NO_KERNEL")) {
    if(target) target(ompt_target,ompt_scope_begin,0,nullptr,id,nullptr);
    if(submit) submit(id,1,1);
+   if(submit && std::getenv("STUB_MULTI_KERNEL")) submit(id,2,1);
    if(target) target(ompt_target,ompt_scope_end,0,nullptr,id,nullptr);
  }
  *a.hitcells_ct=index==0?2:1;
@@ -75,14 +76,43 @@ static void simulate(Chain0_Args& a) {
    else cudaMemcpy(&host_count,a.hitcells_ct,sizeof(int),2);
  }
 }
+namespace CaloGpuGeneral_cu { void simulate_hits(float,int,Chain0_Args&); }
+namespace CaloGpuGeneral_omp { void simulate_hits(float,int,Chain0_Args&); }
 #ifndef OMP_ONLY
 namespace CaloGpuGeneral_cu {
+#ifdef FORWARD
+// Route recursion through the exported symbol, as a direct self-call can
+// bypass dynamic interposition even in an unoptimized shared library.
+static void recurse(float e,int n,Chain0_Args& a) { simulate_hits(e,n,a); }
+void simulate_hits(float e,int n,Chain0_Args& a) {
+ if(std::getenv("STUB_RECURSE")) recurse(e,n,a);
+ if(std::getenv("STUB_PRE_WORK")) simulate(a);
+ if(std::getenv("STUB_ENERGY")) ++e;
+ if(std::getenv("STUB_HITS")) --n;
+ if(std::getenv("STUB_SCALAR")) ++a.cs;
+ if(std::getenv("STUB_RNG")) a.rand[0]=.75f;
+ auto copy=a;
+ CaloGpuGeneral_omp::simulate_hits(e,n,std::getenv("STUB_ARGS")?copy:a);
+ if(std::getenv("STUB_REPEAT")) CaloGpuGeneral_omp::simulate_hits(e,n,a);
+ if(std::getenv("STUB_POST_WORK")) simulate(a);
+}
+#else
 void simulate_hits(float,int,Chain0_Args& a) { simulate(a); }
+#endif
 }
 #endif
 #ifndef CU_ONLY
 namespace CaloGpuGeneral_omp {
-void simulate_hits(float,int,Chain0_Args& a) { simulate(a); }
+void simulate_hits(float e,int n,Chain0_Args& a) {
+#ifdef REVERSE
+ CaloGpuGeneral_cu::simulate_hits(e,n,a);
+#else
+#ifdef FORWARD
+ if(std::getenv("STUB_CYCLE")) CaloGpuGeneral_cu::simulate_hits(e,n,a);
+#endif
+ simulate(a);
+#endif
+}
 }
 #endif
 namespace CaloGpuGeneral {
@@ -91,10 +121,10 @@ void simulate_hits(float e,int n,Chain0_Args& a) {
  if(use_omp() && std::getenv("STUB_BAD_RNG")) randoms[0]=.125f;
  a.rand=randoms; a.hitcells_ct=&count; a.hitcells_E_h=cells;
  if(std::getenv("STUB_NO_BACKEND")) return;
-#ifndef OMP_ONLY
+#if !defined(OMP_ONLY) && !defined(REVERSE)
  CaloGpuGeneral_cu::simulate_hits(e,n,a);
 #endif
-#ifndef CU_ONLY
+#if !defined(CU_ONLY) && !defined(FORWARD)
  CaloGpuGeneral_omp::simulate_hits(e,n,a);
 #endif
 }
@@ -137,7 +167,8 @@ class NativeObserverTests(unittest.TestCase):
         cls.observer=cls.root/'observer.so'
         subprocess.run(common+['-shared','-fPIC','-pthread',str(OBSERVER),'-o',str(cls.observer),'-ldl'],check=True,capture_output=True)
         cls.binaries = {}
-        for name, flags in [('stub', ['-DCU_ONLY']), ('omp_only', ['-DOMP_ONLY']), ('both', [])]:
+        for name, flags in [('stub', ['-DCU_ONLY']), ('omp_only', ['-DOMP_ONLY']), ('both', []),
+                            ('forward', ['-DFORWARD']), ('reverse', ['-DREVERSE'])]:
             library = cls.root / f'lib{name}.so'
             binary = cls.root / f'simulation-{name}'
             subprocess.run(common + flags + ['-shared', '-fPIC', str(cls.root/'stub.cxx'), '-o', str(library)],
@@ -171,11 +202,36 @@ class NativeObserverTests(unittest.TestCase):
                 self.assertEqual(comparison['status'],'passed',comparison)
                 self.assertEqual([row['backend_namespace'] for row in comparison['calls']], [namespace, namespace])
 
+    def test_forwarding_records_one_logical_call_with_all_inner_kernels(self):
+        _, reference = self.run_capture('cuda')
+        for variant, namespace in [('forward', 'CaloGpuGeneral_omp'), ('reverse', 'CaloGpuGeneral_cu')]:
+            with self.subTest(variant=variant):
+                result, actual = self.run_capture('omp', variant=variant, STUB_MULTI_KERNEL='1')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = compare_all(reference, actual, token='a'*32)
+                self.assertEqual(report['status'], 'passed', report)
+                self.assertEqual([(r['backend_namespace'], r['target_submits']) for r in report['calls']],
+                                 [(namespace, 2), (namespace, 2)])
+                for flag in ('STUB_NO_KERNEL', 'STUB_NO_COPY'):
+                    _, actual = self.run_capture('omp', variant=variant, **{flag: '1'})
+                    self.assertEqual(compare_all(reference, actual, token='a'*32)['status'], 'failed')
+
+    def test_forwarding_rejects_ambiguity_and_changed_inputs(self):
+        for flag in ('RECURSE', 'CYCLE', 'REPEAT', 'PRE_WORK', 'POST_WORK', 'ENERGY', 'HITS',
+                     'SCALAR', 'RNG', 'ARGS'):
+            with self.subTest(flag=flag):
+                result, actual = self.run_capture('omp', variant='forward', **{'STUB_'+flag: '1'})
+                self.assertEqual(result.returncode, 86, result.stderr)
+                self.assertIn('FastCalo holdout capture failed:', result.stderr)
+                with self.assertRaises(ValueError):
+                    read_all(actual, 'omp', 'a'*32)
+
     def test_each_host_call_requires_exactly_one_compatible_backend(self):
         for backend, variant, options, reason in (
                 ('omp', 'both', {}, 'ambiguous kernel invocation'),
                 ('omp', 'stub', {'STUB_NO_BACKEND': '1'}, 'missing backend simulate_hits'),
-                ('cuda', 'omp_only', {}, 'unexpected OpenMP backend')):
+                ('cuda', 'omp_only', {}, 'unexpected OpenMP backend'),
+                ('cuda', 'forward', {}, 'unexpected OpenMP backend')):
             with self.subTest(reason=reason):
                 result, actual = self.run_capture(backend, variant=variant, **options)
                 self.assertEqual(result.returncode, 86)

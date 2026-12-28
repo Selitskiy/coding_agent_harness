@@ -1,3 +1,4 @@
 [console_scripts]
 agent-harness = agent_harness.cli:main
+agent-harness-holdout = agent_harness.holdout:main
 agent-state-model = agent_state_model.cli:main

@@ -10,6 +10,7 @@ import unittest
 from agent_harness.cli import _task_outcome, render_result
 from agent_harness.fidelity import attach_fidelity, public_cell_feedback
 from agent_harness.holdout import resolve_holdout
+from agent_harness.run_diagnostics import comparison_checks, comparison_rates
 from agent_harness.runner import _task_status, execute
 from agent_harness.validation import resolve_validation, run_validation
 
@@ -40,6 +41,33 @@ def result_for(public, private):
 
 
 class FidelityTests(unittest.TestCase):
+    def test_private_success_requires_all_evidence_even_when_cells_match(self):
+        for field in ("offload_status", "capture_status", "execution_status", "numerical_status",
+                      "target_submits", "inputs_match"):
+            with self.subTest(field=field):
+                result = result_for([], [1])
+                del result["holdout_validation"]["calls"][0][field]
+                attach_fidelity(result, [], [1])
+                self.assertEqual(_task_outcome(result)[0], "failed")
+
+    def test_comparison_includes_all_enabled_calls_and_counts_missing_results(self):
+        result = result_for([1, 2], [2])
+        result["fidelity_tests"]["public_call_2"]["backends"]["cuda"]["maximum_absolute_error"] = .008
+        checks = comparison_checks(result)
+        self.assertEqual(checks["public"]["maximum_absolute_error"], .008)
+        self.assertEqual(checks["private"]["maximum_absolute_error"], 0)
+        result["holdout_validation"] = {"status": "not_run", "failure_category": "timeout"}
+        attach_fidelity(result, [1, 2], [2])
+        timed_out = comparison_checks(result)
+        self.assertEqual(timed_out["private"]["failure_category"], "timeout")
+        self.assertIsNone(timed_out["private"]["maximum_absolute_error"])
+        rates = comparison_rates([{"variant": "configured", "checks": checks},
+                                  {"variant": "configured", "checks": timed_out},
+                                  {"variant": "alternate", "checks": comparison_checks(result_for([1], []))}])
+        self.assertEqual(rates["configured"]["private"], {"enabled": 2, "passed": 1, "pass_rate": .5})
+        self.assertEqual(rates["configured"]["public"]["pass_rate"], 1)
+        self.assertNotIn("private", rates["alternate"])
+
     def test_all_nonempty_selections_and_failure_of_each_required_slot(self):
         for public, private in itertools.product(([], [1], [2], [1, 2]), repeat=2):
             if not (public or private):

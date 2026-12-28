@@ -82,6 +82,7 @@ class FastCaloNumericalTests(unittest.TestCase):
         self.records[1].update(count=7, cells=[{"cell_id": cell, "energy": energy} for cell, energy in observed])
         report = self.check(process_exit=0)
         self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["failure_category"], "numerical_failure")
         self.assertEqual(len(report["missing_cell_ids"]), 39)
         self.assertEqual(len(report["energy_mismatches"]), 7)
         self.assertAlmostEqual(report["maximum_absolute_error"], 4249.51)
@@ -89,6 +90,8 @@ class FastCaloNumericalTests(unittest.TestCase):
     def test_absent_empty_truncated_duplicate_or_stale_records_fail(self):
         absent = check_capture(REFERENCE, self.capture, "omp", self.token)
         self.assertEqual(absent["status"], "failed")
+        self.assertEqual(absent["failure_category"], "capture_failure")
+        self.assertEqual(absent["numerical_status"], "unavailable")
         for records in ([], self.records[:1], self.records[:2], self.records + self.records):
             self.assertEqual(self.check(records)["status"], "failed")
         records = deepcopy(self.records)
@@ -104,6 +107,7 @@ class FastCaloNumericalTests(unittest.TestCase):
         (self.root / "omp.log").write_text("TFile::Close\nTROOT::EndOfProcessCleanups")
         result = self.check(self.records[:-1], process_exit=139)
         self.assertEqual(result["failure_stage"], "root_shutdown")
+        self.assertEqual(result["failure_category"], "execution_failure")
         self.assertEqual(result["execution_status"], "failed")
         self.assertEqual(result["capture_status"], "incomplete")
         self.assertEqual(result["numerical_status"], "passed")
@@ -118,12 +122,29 @@ class FastCaloNumericalTests(unittest.TestCase):
             result = self.check(records)
             self.assertEqual(result["numerical_status"], "passed")
             self.assertEqual(result["offload_status"], "unverified")
+            self.assertEqual(result["failure_category"], "offload_failure")
             self.assertEqual(result["status"], "failed")
 
     def test_failed_process_or_log_capture_never_pass(self):
-        self.assertEqual(self.check(process_exit=7)["status"], "failed")
-        self.assertEqual(self.check(process_exit=124)["status"], "failed")
-        self.assertEqual(self.check(log_exit=1)["status"], "failed")
+        for args, category in [({"process_exit": 7}, "execution_failure"),
+                               ({"process_exit": 124}, "execution_failure"),
+                               ({"process_exit": 124, "shell_timeout": True}, "timeout"),
+                               ({"log_exit": 1}, "capture_failure")]:
+            report = self.check(**args)
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["failure_category"], category)
+
+    def test_capture_exit_requires_both_marker_and_exit_code(self):
+        self.assertEqual(self.check([], process_exit=86)["failure_category"], "execution_failure")
+        (self.root / "omp.log").write_text("FastCalo capture failed: cannot write cell map\n")
+        self.assertEqual(self.check([], process_exit=86)["failure_category"], "capture_failure")
+        self.assertEqual(self.check([], process_exit=139)["failure_category"], "execution_failure")
+
+    def test_wrong_call_context_and_missing_reference_are_distinct(self):
+        self.records[1]["nhits"] += 1
+        self.assertEqual(self.check()["failure_category"], "input_mismatch")
+        report = check_capture(self.root / "missing.json", self.capture, "omp", self.token)
+        self.assertEqual(report["failure_category"], "infrastructure_failure")
 
     def test_summary_requires_both_current_successful_backend_reports(self):
         for mode in ("cuda", "omp"):

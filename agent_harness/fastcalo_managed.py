@@ -186,7 +186,8 @@ class ManagedFastCalo:
                                 "capture_sha256": report["capture_sha256"]})
             self.baseline.update(status="passed")
         except Exception as exc:
-            self.baseline.update(infrastructure_failure=True, reason=str(exc))
+            self.baseline.update(infrastructure_failure=True, reason=str(exc),
+                                 failure_category="timeout" if isinstance(exc, TimeoutError) else "infrastructure_failure")
             raise
         finally:
             _write_json(directory / "metadata.json", self.baseline)
@@ -246,6 +247,7 @@ class ManagedFastCalo:
                       "execution_started": stage == "capture", "errors": [str(exc)], "reason": str(exc),
                       "status": "failed" if stage == "capture" else "not_run"}
         report["build_configuration"] = checks.build_configuration(build)
+        checks.classify_failure(report, report.get("calls", ()))
         _write_json(directory / (mode + "-comparison.json"), report)
         return report
 
@@ -305,10 +307,15 @@ class ManagedFastCalo:
             reports.setdefault(mode, {"backend": mode, "status": "not_run", "execution_started": False,
                 "failure_stage": failed_stage, "reason": reason,
                 "infrastructure_failure": result.get("infrastructure_failure", False), "errors": [reason]})
+            if reports[mode]["status"] == "not_run" and result["status"] == "timeout":
+                reports[mode]["failure_category"] = "timeout"
+            elif "failure_category" not in reports[mode]:
+                checks.classify_failure(reports[mode])
         numerical = {"schema_version": 1, "kind": "fastcalo_cell_energy", "backends": reports,
                      "status": result["status"], "artifacts_directory": str(artifacts),
                      "fidelity_calls": spec.fidelity_calls, "candidate": result.get("candidate")}
         path = directory / "fastcalo-result.json"
+        checks.classify_failure(numerical, reports.values())
         _write_json(path, numerical)
         result.update(numerical_validation=numerical, numerical_validation_file=str(path))
         stdout.write_text("\n".join(f"{mode} {row['status']}" for mode, row in reports.items()) + "\n")

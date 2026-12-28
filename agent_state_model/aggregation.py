@@ -17,6 +17,8 @@ def aggregate(events, config: dict, workspace_root="") -> tuple[list[str], list[
         reference = {"role": next(iter(roles)) if len(roles) == 1 else "mixed",
                      "source": members[0]["source"], "line": members[0]["line"],
                      "aggregation": mode, "end_reason": reason, "members": list(members)}
+        if "timestamp" in members[-1]:
+            reference["timestamp"] = members[-1]["timestamp"]
         # Legacy consumers can still follow the first source; members is the
         # authoritative list when a fragment spans multiple continuation files.
         additional = [m["line"] for m in members[1:] if m["source"] == reference["source"]]
@@ -42,6 +44,8 @@ def aggregate(events, config: dict, workspace_root="") -> tuple[list[str], list[
             detector = ChangeDetector(config, workspace_root)
         reference = {"role": event.role, "source": event.source, "line": event.line,
                      "identity": event.identity, "session": event.session}
+        if event.timestamp is not None:
+            reference["timestamp"] = event.timestamp
         member = {**reference, **({"tools": event.tools} if event.tools else {})}
         members.append(member)
         parts.append(f"[{event.role}]\n{event.text}")

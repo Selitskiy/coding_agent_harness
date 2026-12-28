@@ -1,5 +1,6 @@
 import contextlib
 from copy import deepcopy
+from importlib import metadata
 import importlib.util
 import io
 import json
@@ -16,6 +17,40 @@ except ImportError:
 
 @unittest.skipIf(torch is None, "optional torch dependency not installed")
 class SourceEmbeddingTests(unittest.TestCase):
+    def test_incompatible_semantic_stack_fails_before_model_import(self):
+        from agent_state_model.cli import main
+        for options in (["--code-boundary-source", "changes", "--embedding-model", "unused"],
+                        ["--code-boundary-source", "source-embedding", "--code-embedding-model", "unused"]):
+            for sentence, transformers in (("6.3.0", "5.20.2"), ("5.1.2", "5.20.2"), ("6.3.0", "4.57.6")):
+                packages = {"sentence-transformers": sentence, "transformers": transformers}
+                error = io.StringIO()
+                with (
+                    self.subTest(options=options, packages=packages),
+                    patch.object(torch, "__version__", "2.4.1+cu121"),
+                    patch("agent_state_model.embeddings.metadata.version", side_effect=packages.__getitem__),
+                    patch.dict("sys.modules", {"sentence_transformers": None}),
+                    contextlib.redirect_stderr(error),
+                    self.assertRaises(SystemExit) as exit_code,
+                ):
+                    main(["prepare", *options])
+                self.assertEqual(exit_code.exception.code, 2)
+                for expected in ("torch 2.4.1+cu121", f"sentence-transformers {sentence}",
+                                 f"transformers {transformers}", "state-model-semantic", "constraints-cu121.txt"):
+                    self.assertIn(expected, error.getvalue())
+                self.assertNotIn("Traceback", error.getvalue())
+
+    def test_hash_encoders_stay_available_without_semantic_packages(self):
+        from agent_state_model.embeddings import HashEncoder, SentenceEncoder
+        from agent_state_model.source_embeddings import SourceEmbedding
+        with patch("agent_state_model.embeddings.metadata.version",
+                   side_effect=metadata.PackageNotFoundError("sentence-transformers")) as lookup:
+            HashEncoder().encode(["message"])
+            SourceEmbedding().extract({"a.cu": b"int x;"})
+            lookup.assert_not_called()
+            for create in (lambda: SentenceEncoder("unused"), lambda: SourceEmbedding(model="unused")):
+                with self.assertRaisesRegex(RuntimeError, "state-model-semantic"):
+                    create()
+
     def test_case_sensitive_hash_and_punctuation_are_preserved(self):
         from agent_state_model.source_embeddings import CodeHashEncoder
         encoder = CodeHashEncoder(128)
@@ -186,6 +221,7 @@ class SourceEmbeddingTests(unittest.TestCase):
                  "optional semantic embedding dependency not installed")
 class SemanticSourceEmbeddingTests(unittest.TestCase):
     def test_real_local_transformer_chunks_without_truncation_and_is_frozen(self):
+        from agent_state_model.embeddings import SentenceEncoder
         from sentence_transformers import SentenceTransformer, models
         from transformers import BertConfig, BertModel, BertTokenizerFast
         from agent_state_model.source_embeddings import SemanticCodeEncoder, SourceEmbedding
@@ -204,6 +240,9 @@ class SemanticSourceEmbeddingTests(unittest.TestCase):
             model = SentenceTransformer(modules=[transformer, models.Pooling(16), models.Normalize()])
             local = root / "encoder"
             model.save(str(local))
+            messages = SentenceEncoder(str(local)).encode(["int Foo;", "return foo;"])
+            self.assertEqual(messages.shape, (2, 16))
+            self.assertTrue(torch.isfinite(messages).all())
             backend = SemanticCodeEncoder(str(local), max_tokens=20)
             self.assertFalse(any(p.requires_grad for p in backend.model.parameters()))
             self.assertFalse(backend.model.training)

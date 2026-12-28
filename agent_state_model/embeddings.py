@@ -3,11 +3,41 @@ from __future__ import annotations
 
 from collections import Counter
 import hashlib
+from importlib import metadata
 import math
 import re
 
 import torch
 from torch.nn import functional as F
+
+
+def load_sentence_transformer(model, *, revision, device, local_files_only):
+    """Check distribution metadata before importing the optional ML stack."""
+    install = "python -m pip install -e '.[state-model-semantic]'"
+    if str(torch.__version__) == "2.4.1+cu121":
+        install += " --constraint constraints-cu121.txt --extra-index-url https://download.pytorch.org/whl/cu121"
+    hint = f"From the repository root, run {install}"
+    try:
+        sentence_version = metadata.version("sentence-transformers")
+        transformers_version = metadata.version("transformers")
+        from packaging.specifiers import SpecifierSet
+    except ImportError as exc:
+        raise RuntimeError(f"Missing semantic embedding dependency ({exc}). {hint}") from exc
+
+    # Transformers can disable an installed PyTorch during import even if pip
+    # found no dependency conflicts. Check the supported versions first.
+    if (sentence_version not in SpecifierSet(">=3,<6")
+            or transformers_version not in SpecifierSet(">=4.41,<5")):
+        raise RuntimeError(
+            f"Unsupported semantic embedding dependencies (torch {torch.__version__}, "
+            f"sentence-transformers {sentence_version}, transformers {transformers_version}). "
+            f"Use sentence-transformers>=3,<6 and transformers>=4.41,<5. {hint}")
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as exc:
+        raise RuntimeError(f"Cannot import Sentence Transformers ({exc}). {hint}") from exc
+    return SentenceTransformer(model, revision=revision, device=device,
+                               local_files_only=local_files_only, trust_remote_code=False)
 
 
 class HashEncoder:
@@ -40,12 +70,8 @@ class SentenceEncoder:
 
     def __init__(self, model: str, *, revision: str | None = None,
                  local_files_only: bool = True, batch_size: int = 32, device: str = "cpu"):
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as exc:
-            raise ValueError("Install the state-model-semantic extra for Sentence Transformer embeddings") from exc
-        self.model = SentenceTransformer(model, revision=revision, device=device,
-                                         local_files_only=local_files_only, trust_remote_code=False)
+        self.model = load_sentence_transformer(model, revision=revision, device=device,
+                                               local_files_only=local_files_only)
         self.model.eval()
         self.dimension = self.model.get_sentence_embedding_dimension()
         self.batch_size = batch_size

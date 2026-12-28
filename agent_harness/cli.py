@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import io
 import json
 import math
@@ -10,6 +11,7 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 # VS Code's "Debug Python File" launches this file outside its package.
 if __name__ == "__main__" and not __package__:
@@ -18,13 +20,14 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "agent_harness"
 
-from .config import load_config
+from .config import load_config, resolve_path
 from .fidelity import diagnostic_detail, fidelity_passed
 from .processes import ProcessCleanupError, ProcessRun
 from .reporting import configuration_summary
 from .retrospective import ASSESSMENT_BASIS
 from .run_deadline import RunDeadline
-from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary
+from .run_diagnostics import comparison_checks
+from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary, save_prompt_comparison
 from .numerical_summary import final_openmp_summary
 from .runner import (TaskInterrupted, conditional_success_reason, execute, provider_error,
                      recovery_validation_passed)
@@ -186,6 +189,8 @@ def _print_fidelity(result, *, file=None):
         expected = row.get("expected_cells")
         counts = f"{matched if matched is not None else '?'}/{expected or '?'} cells"
         detail = diagnostic_detail(row)
+        if row.get("failure_category"):
+            detail += (", " if detail else "") + f"category={row['failure_category']}"
         return f"{counts}, max absolute error={value}" + (", " + detail if detail else "")
 
     def backend_label(name, backend):
@@ -242,12 +247,27 @@ def _print_task_status(result: dict, *, file=None) -> None:
     if baseline:
         cached = " (cached)" if baseline.get("cached") else ""
         print(f"  CUDA baseline: {baseline['status'].upper().replace('_', ' ')}{cached}", file=file)
+        if baseline.get("failure_category"):
+            print(f"  CUDA baseline failure category: {baseline['failure_category']}", file=file)
         if baseline.get("reason"):
             print(f"    {baseline['reason']}", file=file)
     for candidate in result.get("candidates", []):
         print(f"  Candidate {candidate['attempt']} ({candidate['validation_status']}): {candidate['source']}", file=file)
         for line in candidate["regressions"]:
             print(f"    {line}", file=file)
+    for index, attempt in enumerate(result.get("attempts") or []):
+        progress = attempt.get("public_progress")
+        if progress:
+            seconds = progress["seconds_since_improvement"]
+            age = f"{seconds:,.1f}s" if seconds is not None else "unavailable"
+            errors = progress["repeated_errors"]
+            print(f"  Attempt {index} progress: source changed={progress['source_changed']}, "
+                  f"repeated commands={progress['repeated_commands']}, "
+                  f"repeated errors={sum(errors.values()) if errors is not None else 'unavailable'}, "
+                  f"time since improvement={age}", file=file)
+    first_pass = (result.get("public_progress") or {}).get("first_public_pass_seconds")
+    if first_pass is not None:
+        print(f"  First passing public validation: {first_pass:,.3f}s", file=file)
     validation = _validation_result(result)
     if validation is None:
         print("  Validation: NOT CONFIGURED", file=file)
@@ -260,6 +280,8 @@ def _print_task_status(result: dict, *, file=None) -> None:
         detail = f" (exit={exit_code})" if exit_code is not None else ""
         reason = f" — {validation['reason']}" if validation.get("reason") else ""
         print(f"  Validation: {label}{detail}{reason}", file=file)
+        if validation.get("failure_category"):
+            print(f"  Validation failure category: {validation['failure_category']}", file=file)
         if validation.get("error"):
             print(f"  Validation error: {validation['error']}", file=file)
         if validation.get("infrastructure_failure"):
@@ -294,6 +316,9 @@ def _print_task_status(result: dict, *, file=None) -> None:
             phase = private["failure_stage"].replace("_", " ").replace("root shutdown", "ROOT shutdown")
             reason = f" — {private['reason']}" if private.get("reason") else ""
             print(f"  Private benchmark failure stage: {phase}{reason}", file=file)
+        if private.get("failure_category"):
+            print(f"  Private benchmark failure category: {private['failure_category']} "
+                  f"(numerical={private.get('numerical_status', 'unavailable')})", file=file)
         error = private.get("maximum_absolute_error")
         detail = "unavailable" if error is None else f"{error:.10g} (tolerance: {private['absolute_tolerance']:.10g})"
         if private.get("coverage") == "partial":
@@ -324,11 +349,46 @@ def _format_process_cleanup(cleanup: dict) -> str:
             f"(SIGTERM={count}, SIGKILL={forced}; coverage={cleanup.get('coverage', 'unknown')})")
 
 
+def _print_diagnostics(result, file):
+    if comparison := result.get("prompt_comparison"):
+        print(f"  Prompt comparison: pair {comparison['pair']}, {comparison['variant']} "
+              f"({comparison['initial_prompt_sha256'][:12]})", file=file)
+    if limit := result.get("invocation_timeout_seconds"):
+        print(f"  Agent invocation limit: {_format_duration(limit)}", file=file)
+    for i, attempt in enumerate(result.get("attempts") or [result]):
+        if attempt.get("agent_protocol_error"):
+            print(f"  Attempt {i}: agent protocol error (tool call in final text)", file=file)
+        if attempt.get("timeout_scope") == "invocation":
+            print(f"  Attempt {i}: invocation time limit reached", file=file)
+        if cycle := attempt.get("debug_cycle"):
+            changed = {True: "changed", False: "unchanged", None: "unknown"}[cycle["source_changed"]]
+            errors = ", ".join(f"{k}={v}" for k, v in cycle["recurring_errors"].items())
+            print(f"  Attempt {i}: repeated debugging (source {changed}, "
+                  f"repeat commands={cycle['repeated_commands']}, {errors})", file=file)
+    timings = result.get("timings")
+    if not timings:
+        return
+
+    def seconds(key):
+        value = timings.get(key + "_seconds")
+        return "unavailable" if value is None else f"{value:,.3f}s"
+
+    print(f"  Agent time: {seconds('agent')} (reported API inference={seconds('inference')} "
+          f"over {timings.get('inference_invocations', 0)}/{timings.get('invocations', 0)} invocations, "
+          f"tool waits={seconds('agent_tool')} over {timings.get('timed_tool_calls', 0)} calls)", file=file)
+    print(f"  Validation time: baseline={seconds('baseline')}, public={seconds('public_validation')}, "
+          f"private={seconds('private_validation')} (managed builds={seconds('build')}, "
+          f"simulations={seconds('simulation')})", file=file)
+    print(f"  Process cleanup time: startup={seconds('startup_cleanup')}, "
+          f"during run={seconds('cleanup')}", file=file)
+
+
 def _write_result(name: str, result: dict, *, file=None) -> None:
     print(f"{name}: {result['status']} "
           f"(exit={result['exit_code']}, {result['duration_seconds']}s) "
           f"-> {result['run_dir']}", file=file)
     _print_task_status(result, file=file)
+    _print_diagnostics(result, file)
     if result.get("startup_process_cleanup"):
         print(f"  {_format_process_cleanup(result['startup_process_cleanup'])}", file=file)
     if result.get("timeout_reason"):
@@ -469,6 +529,51 @@ def _run_processes(args, mode: str, *, first_run: bool):
                 raise ProcessCleanupError(f"Process tracking finalization failed: {exc}") from exc
 
 
+def _prompt_schedule(experiment, repeat, alternate):
+    if alternate is None:
+        for index in range(1, repeat + 1):
+            yield index, experiment
+        return
+    root = Path(__file__).resolve().parent.parent
+    group = uuid4().hex
+    variants = []
+    for label, path in (("configured", experiment["prompt_file"]), ("alternate", alternate)):
+        prompt = resolve_path(path, root)
+        variants.append((label, str(prompt), hashlib.sha256(prompt.read_bytes()).hexdigest()))
+    if variants[0][2] == variants[1][2]:
+        raise ValueError("Both comparison prompts have identical contents")
+    for pair in range(1, repeat + 1):
+        for position, (label, prompt, digest) in enumerate(variants, 1):
+            if hashlib.sha256(Path(prompt).read_bytes()).hexdigest() != digest:
+                raise ValueError("A comparison prompt changed during the schedule")
+            comparison = dict(group=group, variant=label, pair=pair, position=position,
+                              initial_prompt_sha256=digest)
+            yield pair, dict(experiment, prompt_file=prompt, _prompt_comparison=comparison)
+        variants.reverse()
+
+
+def _record_comparison(result, comparison, rows):
+    attempts = result.get("attempts") or []
+    rows.append({**comparison, "run_dir": result["run_dir"], "model": result.get("model"),
+                 "archive_sha256": (result.get("project_setup") or {}).get("archive_sha256"),
+                 "task_status": _task_outcome(result)[0], "duration_seconds": result["duration_seconds"],
+                 "timings": result.get("timings"), "tool_calls": result["metrics"].get("tool_calls"),
+                 "checks": comparison_checks(result), "timeout_scope": result.get("timeout_scope"),
+                 "progress": [a["public_progress"] for a in attempts if "public_progress" in a],
+                 "invocation_timeouts": sum(a.get("timeout_scope") == "invocation" for a in attempts),
+                 "protocol_errors": sum(bool(a.get("agent_protocol_error")) for a in attempts),
+                 "debug_cycles": sum(bool(a.get("debug_cycle")) for a in attempts)})
+    path = save_prompt_comparison(Path(result["run_dir"]), rows)
+    print(f"  Prompt comparison report: {path}")
+    if comparison["position"] == 2 and len(rows) >= 2 and rows[-2]["pair"] == comparison["pair"]:
+        pair = rows[-2:]
+        if not pair[0]["archive_sha256"] or pair[0]["archive_sha256"] != pair[1]["archive_sha256"]:
+            print("  Warning: matching initial archives could not be verified", file=sys.stderr)
+        for row in pair:
+            print(f"  Pair {row['pair']} {row['variant']}: {row['task_status']}, "
+                  f"{row['duration_seconds']:,.3f}s, tools={row['tool_calls']}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Run configured coding-agent CLI experiments")
     ap.add_argument("--config", "-c", default="exaamples/experiments.json", help="JSON configuration file")
@@ -480,6 +585,8 @@ def main(argv=None) -> int:
                     help="Override inference setting; supports nested provider_options.foo=VALUE")
     ap.add_argument("--model", help="Override model for selected experiments")
     ap.add_argument("--prompt-file", help="Override prompt file for selected experiments")
+    ap.add_argument("--compare-prompt-file", metavar="FILE",
+                    help="Run clean pairs with the selected and alternate initial prompts, alternating pair order")
     ap.add_argument("--cwd", metavar="DIR",
                     help="Start selected agents in DIR (relative to the configuration file)")
     ap.add_argument("--skip-sandbox-cleanup", action="store_true",
@@ -512,6 +619,9 @@ def main(argv=None) -> int:
         matched = [x for x in config["experiments"] if not names or x["name"] in names]
         if names - {x["name"] for x in matched}:
             raise ValueError(f"Unknown experiments: {', '.join(sorted(names - {x['name'] for x in matched}))}")
+        if args.compare_prompt_file is not None and (
+                args.skip_sandbox_cleanup or any(not exp.get("initial_project_tarball") for exp in matched)):
+            raise ValueError("Clean prompt comparisons require initial_project_tarball and sandbox reset")
         failed = 0
         overrides = {}
         for assignment in args.set or []:
@@ -558,7 +668,8 @@ def main(argv=None) -> int:
                     **experiment.get("experiment_environment", {}), "mode": args.environment_mode}
             repeat = args.repeat if args.repeat is not None else experiment.get("repeat", 1)
             mode = experiment.get("process_cleanup", default_cleanup)
-            for index in range(1, repeat + 1):
+            comparison_rows = []
+            for index, experiment in _prompt_schedule(experiment, repeat, args.compare_prompt_file):
                 # Cleanup and finalization errors must stop the entire schedule.
                 with _run_processes(args, mode, first_run=first_run) as startup_cleanup:
                     first_run = False
@@ -566,6 +677,8 @@ def main(argv=None) -> int:
                         summary = configuration_summary(config, experiment)
                         if not args.dry_run:
                             progress = f" run {index}/{repeat}" if repeat > 1 else ""
+                            if comparison := experiment.get("_prompt_comparison"):
+                                progress = f" pair {index}/{repeat} ({comparison['variant']})"
                             print(f"{experiment['name']}: starting{progress}")
                             _print_configuration(summary)
                         result = execute(config, experiment, base, dry_run=args.dry_run,
@@ -590,9 +703,11 @@ def main(argv=None) -> int:
                         if _task_outcome(result)[0] in {"failed", "conditional_success"}:
                             failed += 1
                         _report_result(experiment["name"], result)
+                        if comparison := experiment.get("_prompt_comparison"):
+                            _record_comparison(result, comparison, comparison_rows)
                     if interrupted:
                         return 130
-                    if result.get("timeout_scope") in ("run", "development"):
+                    if result.get("timeout_scope") in ("run", "development", "invocation") or result.get("agent_protocol_error"):
                         for stage in (result, result.get("validation"), result.get("holdout_validation")):
                             cleanup = (stage or {}).get("process_cleanup") or {}
                             if cleanup.get("status") == "failed":

@@ -10,10 +10,23 @@ def agent_reported_error(result: dict) -> bool:
     return parsed.get("is_error") is True or bool(parsed.get("errors") and parsed.get("is_error") is not False)
 
 
+def malformed_tool_call(parsed: dict) -> bool:
+    """Only inspect terminal assistant text. Tool results and quoted examples are not commands."""
+    text = parsed.get("result", parsed.get("final_text"))
+    if not isinstance(text, str):
+        return False
+    text = text.rstrip()
+    if not text.endswith("</tool_call>"):
+        return False
+    # The affected provider also emitted orphan closing tags after otherwise ordinary prose.
+    prefix = text.removesuffix("</tool_call>").rstrip(" \t")
+    return not prefix or prefix.endswith(("\n", "}")) or "<tool_call>" in prefix
+
+
 def completion_marker_found(result: dict, stdout_path: Path, marker: str | None) -> bool | None:
     if marker is None:
         return None
-    if agent_reported_error(result):
+    if result.get("agent_protocol_error") or result.get("timeout_scope") == "invocation" or agent_reported_error(result):
         return False
     fmt = result.get("output_format", "text")
     if fmt == "text":

@@ -12,7 +12,8 @@ or substitute the current experimental workspace for historical source.
 
 Start with [representation choices](#choose-representations-and-dependencies),
 [artifact locations](#prepared-data-and-artifacts),
-[reading code boundaries](#read-code-boundary-data), or
+[reading code boundaries](#read-code-boundary-data),
+[visualization metrics and formulas](#visualization-metrics-and-formulas), or
 [troubleshooting](#troubleshooting). Configure source/result collection in the
 [harness capture guide](../README.md#durable-source-and-prompt-captures-for-the-state-model).
 
@@ -64,6 +65,23 @@ python -m pip install -e '.[state-model]' \
   --extra-index-url https://download.pytorch.org/whl/cu121
 python -m pip check
 ```
+
+For neural source or message embeddings, install the semantic extra with
+the same constraints. This command also repairs an environment where
+Transformers disabled PyTorch 2.4.1 during import.
+
+```bash
+source ~/pytorch-env/bin/activate
+python -m pip install -e '.[state-model,state-model-semantic]' \
+  --constraint constraints-cu121.txt \
+  --extra-index-url https://download.pytorch.org/whl/cu121
+python -m pip check
+python -c 'import torch, transformers, sentence_transformers; print(torch.__version__, transformers.__version__, sentence_transformers.__version__)'
+```
+
+The expected versions are `2.4.1+cu121`, `4.57.6` and `5.1.2`, respectively.
+The import check catches runtime incompatibilities that `pip check` can miss.
+The constraints also pin `tokenizers` and `huggingface-hub` for this host.
 
 Add `state-model-visualization` to the extras for trajectory reports.
 After changing PyTorch, restart any running Python sessions. Verify the
@@ -117,7 +135,8 @@ Code encoder flags apply to `source-embedding`. Semantic encoders use their nati
 dimension; the `*-dim` flags select hash dimensions. Frozen model files are local
 by default; `--allow-download` explicitly permits retrieval.
 
-Install extras in the interpreter used to run the corresponding command:
+Install extras in the interpreter used to run the corresponding command.
+On the CUDA 12.1 host, use the [constrained installation commands](#pytorch-241-with-cuda-121).
 
 | Work | Installation |
 | --- | --- |
@@ -846,7 +865,22 @@ python3 -m agent_state_model export \
   --output agent_state_model/artifacts/code-embedding-states.pt
 ```
 
-For a frozen semantic code encoder, install `.[state-model-semantic]` and add
+For a frozen semantic code encoder, install `.[state-model-semantic]` using
+the [CUDA 12.1 instructions](#pytorch-241-with-cuda-121) on the GPU host. For
+example, prepare a separate dataset with a general-purpose Sentence Transformer.
+
+```bash
+python -m agent_state_model prepare --run '*fastcalo*' \
+  --code-boundary-source source-embedding \
+  --code-embedding-model sentence-transformers/all-MiniLM-L6-v2 \
+  --allow-download \
+  --output agent_state_model/artifacts/semantic-code.pt
+```
+
+Check `semantic-code.json` for `code_boundary.extractor.encoder.kind` equal
+to `sentence-transformer` and inspect `code_boundary_availability` for the
+number of observed `c0` and `cf` vectors. Pass `semantic-code.pt` as the dataset
+for training and export. To use a different model, specify
 `--code-embedding-model /path/to/local/encoder` or a Sentence Transformer model ID.
 Use `--code-embedding-revision` to select a particular model revision. Models are
 loaded locally by default; `--allow-download` explicitly permits retrieval.
@@ -1191,7 +1225,7 @@ python3 -m agent_state_model visualize
 ```
 
 The default output is `agent_state_model/artifacts/trajectories.html`. Open it
-in a browser for three base views, with additional distance views for a pair:
+in a browser to explore three base views and the distance views for your selection.
 
 * **2D PCA paths**, with an open circle for the first exported state and a filled
   diamond for the last exported state.
@@ -1199,6 +1233,9 @@ in a browser for three base views, with additional distance views for a pair:
 * **Prediction-error timelines**, showing next-observation MSE in the message
   embedding space. Observation `i` is paired with the error of predicting it
   before consuming it. The prompt `m0` has no prediction error.
+* **Distance to final state**, automatically added for one selected trajectory.
+  The curve measures how far each observation is from that trajectory's last
+  exported hidden state.
 * **Distance between trajectories**, automatically added when exactly two runs
   are selected. This uses Euclidean distance in the original hidden space, with
   relative-progress alignment by default.
@@ -1213,8 +1250,373 @@ number. Legend clicks toggle a run across all views; double-click isolates it.
 The HTML embeds its plotting runtime and sampled data and needs no network or
 server. Source logs and downloadable sidecars remain separate local files.
 
-Use exact exported IDs, as described in the comparison section, to focus on
-selected runs:
+### Distance to the final state of one run
+
+Use an exact exported ID. This works directly with existing `states.pt` exports,
+including those prepared with source embeddings and `--aggregation code-change`.
+
+```bash
+python3 -m agent_state_model visualize \
+  --run 20261221-132103-fastcalo-claude-0fa284ce \
+  --output agent_state_model/artifacts/single-run.html
+```
+
+The default for one trajectory is `--distance-alignment final`. For each
+observation `i`, the curve shows `||h[i] - h[-1]||₂` across every hidden
+dimension before PCA. Use `--time-axis progress` to scale the timelines
+to 0–1. The final distance curve keeps every observation, including the
+prompt, regardless of `--max-points`. An open circle marks the start, a
+triangle the first maximum, and a diamond the endpoint. Click a point to
+inspect its observation, source and code changes in the linked views.
+
+The JSON report stores the full curve in `distance.records` and its metrics
+in `distance.summary`. The `.distance.csv` contains one row per observation
+with the same metrics, original index, progress and source reference.
+
+### Visualization metrics and formulas
+
+The six [dashboard](#trajectory-diagnostics-dashboard) cards summarize one
+exported trajectory. **Distance to final state** measures separation from
+that trajectory's own endpoint. Even a failed run ends at distance zero.
+Use the validation results to judge correctness.
+
+| Dashboard card | Question it answers | Summary field |
+| --- | --- | --- |
+| Path efficiency | How direct was the path between the endpoints? | `path_efficiency` |
+| Mean state velocity | How much did the state move per timed second? | `mean_velocity_per_second` |
+| Distance regression | How many steps moved farther from the endpoint? | `regression_steps` |
+| Longest stagnation | How long did the run go without setting a new best distance? | `longest_stagnation_seconds` or `longest_stagnation_steps` |
+| State recurrence | How often did the trajectory return near an earlier state? | `recurrence_count` |
+| Time to first passing validation | When did public validation first pass? | `first_public_pass_seconds` or `first_public_pass_elapsed_seconds` |
+
+See the [worked example](#worked-example) for all six measures. For two runs,
+see [distance curves and DTW correspondence](#distance-curves-and-dtw-correspondence).
+
+#### Observations, distance and progress
+
+Let $h_0,\ldots,h_N$ be the exported hidden states and $t_i$ their timestamps
+in seconds, when available. There are $N+1$ observations and $N$ steps.
+$h_0$ is the state **after** the initial prompt. $h_N$ is the final exported
+state, even for a truncated prefix. One step advances by one
+[aggregated observation](#three-message-aggregation-modes). For example,
+`--aggregation code-change` can group many tool calls into one step.
+
+All distances use the Euclidean norm over **every hidden dimension before
+PCA**. For vectors $a,b$ of dimension $H$, this is
+$\lVert a-b\rVert_2=\sqrt{\sum_{k=1}^H(a_k-b_k)^2}$.
+The distance to the endpoint $d_i$, step length $s_i$ and cumulative
+path length $L_i$ are
+
+$$
+d_i = \lVert h_i-h_N\rVert_2,\qquad
+s_i = \lVert h_i-h_{i-1}\rVert_2,\qquad
+L_i = \sum_{k=1}^{i}s_k.
+$$
+
+* `distance` is $d_i$. `initial_distance` is $d_0$ and `final_distance` is
+  $d_N=0$. `mean_distance` is $\sum_{i=0}^N d_i/(N+1)$, with equal weight
+  per observation. `maximum_distance` is the largest $d_i$.
+  `maximum_observation` and `maximum_position` locate its first occurrence.
+* `best_distance` is the running minimum $b_i=\min_{0\le k\le i}d_k$.
+  The blue dashed line shows the closest approach so far.
+* `step_length` is $s_i$ for $i\ge1$. `total_path_length` is $L_N$.
+  `mean_step_length` is $L_N/N$ and `maximum_step_length` is the largest
+  $s_i$. With only the prompt, there are no steps to average or maximize.
+* The horizontal position is $i$ for `observation`, $i/\max(1,N)$ for
+  `progress`, or $t_i-t_0$ for `elapsed`. Halfway through the observations
+  can fall well before or after half the elapsed time.
+
+#### Path efficiency
+
+$$
+E = \frac{d_0}{L_N},\qquad
+E_i = \frac{\lVert h_i-h_0\rVert_2}{L_i}.
+$$
+
+The card shows $E$ as a percentage. The `cumulative_efficiency` curve shows
+$E_i$ from the start to the **current** observation. Both ratios range from
+0 to 1. A straight path with no reversal scores 1. A path that moves and
+returns to its start scores 0. A zero-length path or prefix has no defined
+ratio (`null` in JSON, blank in CSV). Low efficiency can reflect useful
+exploration. It does not quantify wasted time.
+
+#### State velocity
+
+The dashboard reports speed, the magnitude of state movement. **Distance
+per observation** is $s_i$ in hidden-state units per step. **Raw speed**
+(`velocity_per_second`) uses seconds. The prompt uses the invocation creation
+time. A fragment uses its last event's timestamp. Let $I$ contain the steps
+with two valid timestamps and a strictly positive time difference.
+
+$$
+\Delta t_i=t_i-t_{i-1},\qquad
+v_i=\frac{s_i}{\Delta t_i}\quad(i\in I),\qquad
+\bar v=\frac{\sum_{i\in I}s_i}{\sum_{i\in I}\Delta t_i}.
+$$
+
+* `timed_steps` is the size of $I$. The card reports $\bar v$, weighting
+  each valid speed by its duration. Missing, equal or decreasing timestamps
+  leave that step's speed blank. A stationary step with positive duration
+  has speed zero. With no timed steps the chart shows step lengths.
+* `median_velocity_per_second` takes the median of available speeds in
+  observations $\max(0,i-W_v+1)$ through $i$. The default window is
+  $W_v=10$ (`--velocity-window`). The median stays blank if the current
+  speed is missing.
+* `velocity_p95` is the 95th percentile of strictly positive raw speeds.
+  Diamonds mark `high_velocity` steps at or above it. There are no diamonds
+  if no speed is positive. A fast step can move toward or away from the endpoint.
+
+#### Distance regression
+
+$$
+\Delta d_i=d_i-d_{i-1},\qquad r_i=\max(0,\Delta d_i).
+$$
+
+The signed bars show `distance_change` ($\Delta d_i$). Negative means closer,
+positive means farther. `regression` is $r_i$. The card shows the **count**
+(`regression_steps`), while `total_regression` measures the **amount**.
+
+$$
+\text{count}=\sum_{i=1}^{N}\mathbf{1}[\Delta d_i>0],\qquad
+\text{amount}=\sum_{i=1}^{N}r_i.
+$$
+
+Each increase adds one to the count, regardless of size. A step can move
+far in hidden space and still contribute zero regression if it ends just
+as close to the endpoint as it started.
+
+#### Stagnation duration
+
+Let $j_i$ be the **first** observation that reached the current best distance.
+
+$$
+j_i=\min\{k \mid 0\le k\le i,\ d_k=b_i\},\qquad
+S_i=i-j_i,\qquad A_i=t_i-t_{j_i}.
+$$
+
+`stagnation_steps` is $S_i$ and `stagnation_seconds` is $A_i$ when timing
+is available. Only a **strictly smaller** distance resets the counters.
+Tying the previous best or moving closer while still above it continues
+the interval. The longest values are the maxima of these counters.
+The interval ends at the last observation **before** the next improvement,
+or at the end of the trajectory if no improvement follows.
+
+With missing or out-of-order timestamps the dashboard uses steps for
+intervals and leaves the longest duration in seconds unavailable.
+[Shading thresholds](#trajectory-diagnostics-dashboard) filter the highlighted
+intervals without changing the counters or the longest interval on the card.
+
+#### State recurrence
+
+The recurrence heatmap shows $D_{ij}=\lVert h_i-h_j\rVert_2$. To count a
+return, the visualizer first computes a radius $R$ from the trajectory's
+nonzero steps and a set of eligible earlier observations $J_i$.
+
+$$
+R=\alpha\,\operatorname{median}\{s_k \mid s_k>0\},\qquad
+J_i=\{j \mid \max(0,i-W)\le j\le i-2\}.
+$$
+
+The defaults are $\alpha=0.1$ (`--recurrence-threshold`) and $W=256$
+(`--recurrence-window`). If every step is zero, $R=0$.
+For a nonempty $J_i$, a return requires **both** $s_i>R$ and
+$\min_{j\in J_i}D_{ij}\le R$. `recurrence_observation` stores the nearest
+eligible index, with the earliest winning a tie. `recurrence_count` counts
+one return per qualifying observation. Consecutive stationary points add
+no returns. Sampling the heatmap leaves the full-trajectory count unchanged.
+
+#### Time to first passing validation
+
+Let $T_p$ be the finish time of the first **public** validation that passed
+across all attempts. The dashboard distinguishes two time origins.
+
+| Display | Formula | Interpretation |
+| --- | --- | --- |
+| Clean run | $T_p-T_{\mathrm{start}}$ | Controller elapsed time, including setup, retries, continuations and validation. Preferred when recorded. |
+| From prompt | $T_p-t_0$ | Elapsed time since the first exported observation. A leading ≈ marks an estimated finish time. |
+
+The first public pass can occur after the last message. It does not imply a
+private pass. Without a timed public pass the card shows **Unavailable**.
+Only controller measurements contribute to clean-run pass-time statistics.
+
+#### Worked example
+
+Consider five one-dimensional states at irregular times. A dash means the
+quantity is undefined at the first observation.
+
+| Observation $i$ | Time (s) | State $h_i$ | Distance $d_i$ | Step $s_i$ | Speed $v_i$ | Change $\Delta d_i$ | Steps since best | Seconds since best |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 0 | 4 | — | — | — | 0 | — |
+| 1 | 2 | 2 | 2 | 2 | 1 | −2 | 0 | 0 |
+| 2 | 7 | 0 | 4 | 2 | 0.4 | +2 | 1 | 5 |
+| 3 | 11 | 0 | 4 | 0 | 0 | 0 | 2 | 9 |
+| 4 | 12 | 4 | 0 | 4 | 4 | −4 | 0 | 0 |
+
+The path travels 8 units for a displacement of 4, giving **50% efficiency**
+and a mean speed of $8/12\approx0.67$ units/s. Observation 2 contributes
+**one regression** of 2 units and **one return** to observation 0
+($R=0.1\times2=0.2$). Observation 3 stays there. The longest stagnation
+lasts **2 steps or 9 seconds**, from observation 1 through 3. If setup took
+16 seconds and public validation first passed 15 seconds after the prompt,
+the two clocks would show **31 seconds** and **15 seconds**, respectively.
+
+#### PCA coordinates and prediction error
+
+**PCA** projects each state onto a shared set of axes. Let $\mu$ be the
+mean of all selected states and let $u_k$ and $\lambda_k$ be the eigenvector
+and eigenvalue of their covariance matrix for principal component $k$, in
+descending order of variance. The coordinate and the fraction of variance
+explained by that axis are
+
+$$
+z_{ik}=u_k^\top(h_i-\mu),\qquad
+q_k=\frac{\lambda_k}{\sum_j\lambda_j}.
+$$
+
+The 2D view retains $q_1+q_2$ of the variance. The 3D view adds $q_3$.
+Constant input gives zero for every displayed fraction. Two states close
+together in the projection can still be far apart in the remaining dimensions.
+
+**Prediction error** compares the observed message embedding $x_i$ of
+dimension $D$ with its prediction $\hat{x}_i$ made before consuming it.
+The timeline and `prediction_mse` column use
+
+$$
+\operatorname{MSE}_i=\frac{1}{D}\sum_{k=1}^D(x_{ik}-\hat{x}_{ik})^2,\qquad i\ge1.
+$$
+
+The initial prompt has no prediction. A peak means the estimator predicted
+that observation poorly. It can occur on a successful test, a compiler
+error or any other unexpected message.
+
+### Trajectory diagnostics dashboard
+
+Selecting one trajectory enables the dashboard automatically. To view a
+specific run with elapsed seconds on all timelines, use
+
+```bash
+python -m agent_state_model visualize \
+  --states agent_state_model/artifacts/states.pt \
+  --run 20261222-142605-fastcalo-claude-7353ce4a \
+  --time-axis elapsed --diagnostics all \
+  --output agent_state_model/artifacts/diagnostics.html
+```
+
+Use an ID present in your states file. The dashboard works with code-change
+aggregation and source embeddings. It requires no training changes. Use
+`--diagnostics none` for the compact distance view or
+`--distance-alignment none` for PCA and prediction errors alone.
+PNG, SVG and PDF show the same diagnostic plots as static figures.
+
+Zoom any timeline to inspect that range across the charts. Select a point or
+bar to inspect its source records, tool names and changed files. Links open
+local log files. The inspector gives line numbers even if the browser cannot
+jump to a particular line. The standalone HTML omits tool arguments and raw
+message bodies. The JSON includes the curve, event timing, intervals,
+settings and displayed recurrence indices under `distance`.
+
+| View | Interpretation and controls |
+| --- | --- |
+| PCA and efficiency | The dashed line connects the endpoints. At each observation, `cumulative_efficiency` divides displacement from the start by distance traveled up to that point. Zero-length prefixes have no ratio. |
+| Distance and signed change | Green means closer to the final state, red means farther and gray means effectively unchanged. The blue dashed line tracks `best_distance`. Bars show signed changes. |
+| Velocity | Switch between raw speed, trailing median and displacement per observation. `--velocity-window 10` uses up to ten observations ending at the selected point. Missing speeds stay blank. Diamonds mark raw speeds at or above the 95th percentile of positive speeds. |
+| Stagnation | The table ranks intervals from the best observation through the last step before improvement, with links to both endpoints. `--stagnation-min-seconds 300` shades intervals from 5 minutes in yellow, 15 in orange and 30 in red. Incomplete timing uses `--stagnation-min-steps 10` and the same 1×, 3× and 6× thresholds. |
+| Recurrence | Dark cells indicate small full-dimensional distances. Click a cell to highlight both states. `--recurrence-threshold 0.1` sets the radius as a fraction of the median nonzero step. `--recurrence-window 256` sets the maximum lookback in original observation indices. |
+| Validation | Green indicates a public pass, blue a private pass, red a failure, orange a timeout, purple a continuation and black the finish. When events coincide, the dashed line splits into colored sections. Attempt 0 is the initial invocation. Use `--no-validation-markers` to hide markers while retaining the timing metrics. |
+
+The recurrence display samples at most `--recurrence-max-points 1000`
+observations uniformly, retaining both endpoints. Its memory use grows
+quadratically with that limit. The interactive radius and lookback controls
+explore displayed pairs. The return count on the card and in CSV and JSON
+uses all observations at the command-line settings.
+
+The default horizontal axis is `observation`. The `elapsed` axis measures
+seconds since the first exported observation and falls back to observation
+indices if timestamps are missing or out of order. Validation can occur
+after the last message. Observation and progress axes place each event on
+the most recent preceding state. Elapsed time preserves the gap. When the
+harness recorded only validation durations, the dashboard uses the agent
+finish time plus those durations and marks estimates with ≈. A pass measured
+from the prompt is labeled separately from the controller's clean-run
+`first_public_pass_seconds`. Truncated prefixes omit later events.
+
+Single-run dashboard headers in HTML, PNG, SVG and PDF show all
+[six metrics](#visualization-metrics-and-formulas). CSV and JSON retain
+the prompt-relative time in `first_public_pass_elapsed_seconds` and label
+estimates with `first_public_pass_elapsed_estimated`.
+
+New preparations save event timing in trajectory metadata. For older
+exports, `visualize` and `report --states` automatically look for saved
+metadata and transcripts under `--results-dir` (default `results/`). An
+export with timestamps can use events from a matching invocation. When
+timestamps are missing, the visualizer replays the original aggregation in
+memory and verifies the observation references, including the member
+records of each fragment, before borrowing any timestamps. The JSON field
+`distance.timing_source` records `matched_transcript` after recovery.
+No retraining or re-export is needed. Missing or mismatched logs leave
+the original timing coverage unchanged. Neither command edits the source
+logs, message fragments or state export.
+
+### Experiment comparison report
+
+Use the final run's cumulative `prompt-comparison.json` to summarize all
+completed pairs. For example, set `COMPARISON` to that file and run
+
+```bash
+python -m agent_state_model report --comparison "$COMPARISON" \
+  --checkpoint agent_state_model/artifacts/semantic-training/model.pt \
+  --output agent_state_model/artifacts/experiment-report.html
+```
+
+Alternatively, select a prompt comparison with `--group GROUP_ID` or use
+repeatable run-folder globs such as `--run '*fastcalo*'`. Use
+`--results-dir` for a moved results tree. For a live schedule, combine
+`--group` with `--watch-until PATH` where the launching shell writes
+the exit status to that file after the harness finishes. The updater
+checks once per minute for newly completed runs and makes a final update
+when the file appears. The group ID is in `metadata.json` under
+`prompt_comparison.group`.
+
+Live reporting is optional and runs separately from the experiment. Each
+refresh that needs trajectory analysis starts a fresh Python process so
+edits during a long experiment cannot mix old and new imports across
+updates. If analysis fails, the watcher still publishes the validation
+results and retries at the next completed run and on finalization. A final
+analysis failure sets `state_error` and returns exit code 1 for the report.
+Regenerate it from the same group and checkpoint without `--watch-until`
+to retry offline. This does not rerun agents or validators.
+
+Use an existing `--states FILE` instead of `--checkpoint` to reuse exported
+trajectories. A checkpoint infers its preparation options, uses local model
+files on CPU, and checks compatibility before exporting states in temporary
+storage. This leaves previous message fragments and run metadata unchanged.
+Use `--states` for custom boundaries. Omit both for a statistics-only report.
+
+The standalone HTML includes original public and private pass rates, timing
+coverage, failures, tool usage and per-attempt diagnostics. For each prompt
+variant and check, `pass_rate` is the number of passing runs divided by
+the number of runs with that check enabled. Timeouts and missing results
+remain in the denominator. Toggle runs to inspect their PCA paths and
+full-dimensional distance curves. Session segments remain separate.
+Groups show medians and inclusive quartiles of available measurements.
+Partial inference times are visible with coverage counts and excluded from
+inference medians. Trajectory statistics require one untruncated segment
+per run. A sibling JSON file contains the records and statistics. When
+using a replay summary with a matching original metadata hash, the replay
+outcome appears separately and preserves the original pass rates.
+
+With state data, the comparison also overlays cumulative efficiency, median
+speed, signed distance changes and steps since the last improvement against
+relative progress. When Plotly is installed, **Open diagnostics** links to a
+dashboard per trajectory using the same joint PCA as the comparison. Keep the
+sibling `<basename>.diagnostics/` folder with the report. The report accepts
+the same diagnostic thresholds and marker flags as `visualize`. Use
+`--diagnostics none` to skip these extra charts and pages, or
+`--diagnostics all` to require Plotly and produce them explicitly.
+
+### Distance curves and DTW correspondence
+
+Use two exact exported IDs to compare trajectories.
 
 ```bash
 python3 -m agent_state_model visualize \
@@ -1224,23 +1626,21 @@ python3 -m agent_state_model visualize \
   --output agent_state_model/artifacts/trajectory-comparison.html
 ```
 
-### Distance curves and DTW correspondence
-
 Distance calculations use all hidden dimensions **before PCA**, from the same
 frozen checkpoint and matching aggregation configurations. The two selected runs
 are called A and B in selection order; the HTML identifies their full IDs.
-Distance options apply independently of `--time-axis`, which controls the
-prediction-error timeline.
+Pair alignment is independent of the prediction-error timeline's `--time-axis`.
 
 | `--distance-alignment` | Pairing and horizontal axis |
 | --- | --- |
+| `final` | Distance to the last exported state, using `--time-axis`. Default for one trajectory. |
 | `progress` | Linearly interpolate both hidden-state paths on a common 0–1 relative-progress grid. This is the default for exactly two runs. |
 | `dtw` | Global dynamic time warping; one curve point per matched pair, with alignment position on the horizontal axis. Also adds a correspondence heatmap. |
 | `index` | Pair observation `i` with observation `i`, stopping at the shorter run's final observation. |
-| `none` | Disable distance views. This is the default when the report contains one or more than two runs. |
+| `none` | Disable distance views for any selection. Default for more than two trajectories. |
 
-An explicit distance mode requires exactly two selected trajectories. For
-example, add DTW views to the two-run report:
+The `progress`, `dtw` and `index` modes require exactly two selected trajectories.
+The following example adds DTW views to the two-run report.
 
 ```bash
 python3 -m agent_state_model visualize \
@@ -1250,22 +1650,44 @@ python3 -m agent_state_model visualize \
   --output agent_state_model/artifacts/trajectory-comparison.html
 ```
 
-Use `--distance-points N` to set the progress grid size (default 201, minimum 2).
-Interpolation happens in the original hidden space; its PCA marker is projected
-using the report's shared basis. Interpolated locations are synthetic positions
-between observations, so clicking the curve shows both neighboring observation
-indices, source references and the interpolation weight. Equal relative progress
+For runs A and B, define the pairwise distance
+$C_{ij}=\lVert h^A_i-h^B_j\rVert_2$. The `index` curve uses $C_{ii}$ over
+the common range. `initial_state_euclidean` is $C_{00}$ and
+`final_state_euclidean` is $C_{N_A,N_B}$, where $N_A$ and $N_B$ are the
+respective last indices.
+
+**Progress alignment** uses `--distance-points` equally spaced values of
+$p$ from 0 to 1 (default 201, minimum 2). For each trajectory with last
+index $N$, set $u=pN$, $j=\lfloor u\rfloor$ and $w=u-j$. Interpolate the
+hidden states first, then measure their distance.
+
+$$
+h(p)=(1-w)h_j+w h_{\lceil u\rceil},\qquad
+d(p)=\lVert h^A(p)-h^B(p)\rVert_2.
+$$
+
+The PCA marker uses the report's shared basis. Clicking an interpolated
+point shows both neighboring observation indices, their source references
+and the interpolation weight $w$. Equal relative progress
 does not establish that the two runs reached the same task milestone. Progress
 refers to the exported path, including only the prefix if it was truncated.
 
-**DTW preserves multiple correspondences explicitly.** For example, a path can
-contain `(A1, B1), (A1, B2), (A1, B3), (A2, B4), (A3, B4)`. Each pair produces
-its own curve value `||hA[i] - hB[j]||₂`; repeated indices are retained. Global
-DTW includes both endpoints and every input state at least once. It minimizes
-the sum of pair distances, with equal-cost ties preferring fewer pairs and then
-diagonal/advance-A/advance-B steps. The reported DTW mean averages the local
-distances on that selected path; it is not a separate minimum-mean objective.
-Repeated states contribute once per matched pair to that mean.
+**Dynamic time warping (DTW)** chooses a path $P^*$ through the heatmap
+of $C_{ij}$. It minimizes total distance and reports the mean distance
+along that path.
+
+$$
+P^*=\arg\min_P\sum_{(i,j)\in P} C_{ij},\qquad
+\bar d_{\mathrm{DTW}}=\frac{1}{\lvert P^*\rvert}\sum_{(i,j)\in P^*} C_{ij}.
+$$
+
+The path includes both endpoints and every sampled state at least once.
+Each step advances A, B or both by one sampled index. Equal-cost ties
+prefer fewer pairs, then diagonal, advance A, advance B. For example,
+`(A1, B1), (A1, B2), (A1, B3), (A2, B4), (A3, B4)` contributes five
+curve values to the mean, including three for `A1`. The same mean appears
+as `dtw_mean_euclidean` in `compare` and `mean_distance` in `visualize`
+with matching DTW settings.
 
 `--dtw-max-points N` (default 512, minimum 2) independently limits the number of
 DTW input states per run. Longer paths are uniformly sampled with endpoints
@@ -1296,7 +1718,7 @@ precede one run's actual endpoint; JSON records `curve_end_distance` separately
 from `final_state_euclidean`. Means from different alignment methods use different
 pairings and weightings. These are descriptive distances in a learned state space.
 
-Each distance report writes `<basename>.distance.csv`, one row per grid position
+Each pair distance report writes `<basename>.distance.csv`, one row per grid position
 or matched pair, with both run IDs, distance, original lower/upper observation
 indices, upper interpolation weights, and source filenames/line numbers for
 both brackets. Exact pairs use identical lower/upper indices and weight zero.
@@ -1337,7 +1759,7 @@ Every invocation also writes sidecars using the output basename:
 | --- | --- |
 | `<basename>.csv` | Coordinates of **every** selected observation, prediction MSE, original indices and source references |
 | `<basename>.json` | PCA mean and component vectors, explained variance, fit/display counts, run IDs, checkpoint and input-file hashes |
-| `<basename>.distance.csv` | When distance views are enabled: every aligned distance, interpolation brackets or exact pairs, and source references |
+| `<basename>.distance.csv` | Every distance to the final state or aligned pair distance, with source references, when enabled |
 
 PCA is fitted **jointly to every state of every selected trajectory**, using one
 shared, centered, unwhitened coordinate system. Each state has equal weight, so
@@ -1346,7 +1768,7 @@ matrix has three rows, each containing one principal direction in the original
 hidden space. Low-dimensional or constant inputs have zero-variance axes.
 Selecting a different collection of runs fits a new shared basis for that report.
 
-`--max-points` (default 512 per run) limits display data only. Sampling retains
+`--max-points` (default 512 per run) limits the PCA and prediction-error views. Sampling retains
 both endpoints, uniform anchors and prediction-error bucket maxima. Lines may
 skip intermediate observations, and fewer than the limit may be displayed when
 anchors overlap error peaks. **PCA fitting and the CSV retain all observations.**
@@ -1366,6 +1788,7 @@ views do not establish semantic equivalence or recovery of true LLM activations.
 | --- | --- |
 | No code statistics in run `metadata.json` | The harness saves source files/hashes. Run `prepare --code-boundary-source source-metrics`, then read its manifest measurements. `metrics.subdirectories` contains change statistics. |
 | Source code embedding is lexical | Hashing is the default source encoder. Install `state-model-semantic` and specify `--code-embedding-model` for a frozen semantic encoder. Message `--embedding-model` is separate. |
+| Transformers disables PyTorch 2.4.1, or importing Sentence Transformers fails with `name 'nn' is not defined` | Reinstall the [constrained semantic extra](#pytorch-241-with-cuda-121). Both semantic encoders check for `sentence-transformers>=3,<6` and `transformers>=4.41,<5` before importing the libraries. |
 | `C0` describes original code instead of the current session start | Source modes default to `--code-initial-source reference`. Select `segment-start` for the actual start of each segment. |
 | All source boundary components are masked | Inspect sample `metadata.code_boundary.c0_unavailable_reason` / `cf_unavailable_reason` and saved capture status. Missing, incomplete, hash-invalid or failed encodings remain unknown. Today's workspace cannot fill historical gaps. |
 | Some source-metric components are masked | Inspect per-file parser diagnostics in `code_boundary.measurements`. Syntax failures retain independent line measurements but mask incomplete structural totals. |

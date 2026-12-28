@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 import re
 
-from .fastcalo_validation import _cells, _json, _number
+from .fastcalo_validation import _cells, _json, _number, classify_failure
 
 TOLERANCE = Decimal("0.01")
 MAX_CAPTURE = 64 * 1024 * 1024
@@ -140,6 +140,7 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
         if not end:
             report["errors"].append("Missing capture finalization")
         if len(actual) > len(expected):
+            report["capture_status"] = "invalid"
             report["errors"].append("GPU call count differs from the frozen reference")
         differences_seen = []
         for number in selected:
@@ -147,7 +148,7 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
             reference = expected[index]
             before = reference["cells"]
             row = {"call_index": index, "status": "failed", "expected_cells": len(before),
-                   "execution_status": report["execution_status"], "capture_status": report["capture_status"],
+                   "execution_status": report["execution_status"], "capture_status": "complete" if end else "incomplete",
                    "offload_status": "unverified", "numerical_status": "unavailable",
                    "actual_cells": None, "matched_cells": 0, "maximum_absolute_error": None}
             if process_exit != 0:
@@ -159,6 +160,8 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
                 produced = _read_map(actual[index], backend)
             except (ValueError, KeyError, TypeError, OverflowError) as exc:
                 report["capture_status"] = row["capture_status"] = "invalid"
+                row.setdefault("failure_stage", "capture")
+                classify_failure(row)
                 row["error"] = str(exc)
                 report["errors"].append(f"GPU call {number}: {exc}")
                 report["missing_cells"] += len(before)
@@ -191,6 +194,10 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
             report["unexpected_cells"] += len(extra)
             if not passed:
                 report["errors"].append(f"GPU call {number}: scalar/RNG inputs, cell IDs, or energies differ")
+            if row["status"] != "passed":
+                row.setdefault("failure_stage", "capture" if not end else "input" if not inputs_match else
+                               "offload" if row["offload_status"] != "verified" else "comparison")
+                classify_failure(row)
         if all(r["offload_status"] == "verified" for r in report["calls"]):
             report["offload_status"] = "verified"
         states = {r["numerical_status"] for r in report["calls"]}
@@ -203,4 +210,9 @@ def compare_all(expected_raw: bytes, actual_raw: bytes, *, token: str, backend="
         report["errors"].append(f"Invalid held-out output: {exc}")
     if not report["errors"]:
         report["status"] = "passed"
-    return report
+    elif "failure_stage" not in report:
+        report["failure_stage"] = ("reference" if report["expected_calls"] is None else
+                                   "capture" if report["capture_status"] != "complete" else
+                                   "input" if any(r.get("inputs_match") is False for r in report["calls"]) else
+                                   "offload" if report["offload_status"] != "verified" else "comparison")
+    return classify_failure(report, report["calls"])

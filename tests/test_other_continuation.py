@@ -67,6 +67,8 @@ if resumed and os.environ.get('FAKE_RESUME_FAIL') == '1':
     print(json.dumps(dict(type='error', message='Requested session cannot be resumed')))
     sys.exit(7)
 message = 'DONE' if turn >= int(os.environ.get('FAKE_STOP_AFTER', '3')) else 'unfinished turn ' + str(turn)
+if turn == 1 and os.environ.get('FAKE_PROTOCOL_ERROR'):
+    message = 'DONE\\n{"name":"Bash","arguments":{"command":"do not execute"}}\\n</tool_call>'
 state['turn'] = turn
 state['messages'].extend([dict(role='user', text=prompt), dict(role='assistant', text=message)])
 history_file.write_text(json.dumps(state))
@@ -101,7 +103,10 @@ else:
     events.append(dict(type='step_finish', part=dict(id='step-' + str(turn), reason='stop',
                        tokens=dict(input=10 * turn, output=turn, cache=dict(read=0, write=0)))))
 for event in events:
-    print(json.dumps(event))
+    print(json.dumps(event), flush=True)
+    if turn == 1 and os.environ.get('FAKE_TIMEOUT'):
+        import time
+        time.sleep(60)
 """, encoding="utf-8")
 
     def config(self, kind, suffix=""):
@@ -142,6 +147,39 @@ for event in events:
             self.assertEqual(len(call["prior_messages"]), index * 2)
             self.assertEqual(call["prior_messages"][0]["text"], self.prompt.read_text())
         return session_id
+
+    def test_invocation_limit_resumes_same_session_after_cleanup_and_failed_validation(self):
+        config, path = self.config("claude")
+        config["agents"]["test"]["env"].update(FAKE_TIMEOUT="1", FAKE_STOP_AFTER="2")
+        exp = config["experiments"][0]
+        check = f"from pathlib import Path; assert len(Path({str(path)!r}).read_text().splitlines()) == 2"
+        exp.update(invocation_timeout_seconds=1, validation={"command": [sys.executable, "-c", check]})
+        result = self.run_task(config)
+        first, last = result["attempts"]
+        self.assertEqual(first["timeout_scope"], "invocation")
+        self.assertEqual(first["effective_timeout_seconds"], 1)
+        self.assertEqual(first["process_cleanup"]["status"], "completed")
+        self.assertEqual(first["validation"]["trigger"], "after_agent_timeout")
+        self.assertEqual(first["validation"]["status"], "failed")
+        self.assertEqual(last["effective_timeout_seconds"], 1)
+        self.assertEqual(result["task_status"], "passed")
+        self.assertEqual(result["timings"]["invocations"], 2)
+        self.assertIn("time limit", self.calls(path)[1]["prompt"])
+        self.assert_history(self.calls(path))
+
+    def test_malformed_tool_call_overrides_marker_and_resumes_same_session(self):
+        config, path = self.config("claude")
+        config["agents"]["test"]["env"].update(FAKE_PROTOCOL_ERROR="1", FAKE_STOP_AFTER="2")
+        result = self.run_task(config)
+        first, last = result["attempts"]
+        self.assertEqual(first["status"], "protocol_error")
+        self.assertEqual(first["agent_protocol_error"], "tool_call_in_final_text")
+        self.assertFalse(first["successful_marker_found"])
+        self.assertTrue(last["successful_marker_found"])
+        calls = self.calls(path)
+        self.assert_history(calls)
+        self.assertIn("tool call in plain text", calls[1]["prompt"])
+        self.assertNotIn("do not execute", calls[1]["prompt"])
 
     def test_marker_retries_resume_exact_history_and_preserve_launch_options(self):
         for kind in ("claude", "opencode"):

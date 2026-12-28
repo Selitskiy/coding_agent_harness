@@ -13,6 +13,8 @@ import re
 import torch
 from torch.nn import functional as F
 
+from .embeddings import load_sentence_transformer
+
 
 _TOKEN_PATTERN = r'\w+|<=>|>>=|<<=|->\*|\.\.\.|::|->|\.\*|==|!=|<=|>=|&&|\|\||\+\+|--|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^=|[^\w\s]'
 
@@ -56,14 +58,10 @@ class SemanticCodeEncoder:
     Actual weights, tokenizer and pooling configurations identify the encoder.
     """
     def __init__(self, model, *, revision=None, max_tokens=512, device="cpu", local_files_only=True):
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as exc:
-            raise ImportError("Semantic code embeddings require the state-model-semantic extra") from exc
         if max_tokens < 1:
             raise ValueError("Code chunk tokens must be positive")
-        self.model = SentenceTransformer(model, revision=revision, device=device,
-                                         local_files_only=local_files_only, trust_remote_code=False)
+        self.model = load_sentence_transformer(model, revision=revision, device=device,
+                                               local_files_only=local_files_only)
         self.model.eval().requires_grad_(False)
         self.tokenizer = self.model.tokenizer
         self.dimension = self.model.get_sentence_embedding_dimension()

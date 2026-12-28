@@ -6,6 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 from .numerical_summary import attach_result_summaries
+from .run_diagnostics import comparison_rates
 
 
 SUMMARY_FILENAME = "terminal_summary.txt"
@@ -32,6 +33,14 @@ def save_summary(run_dir: Path, text: str) -> Path:
     """Save inside an existing run directory; never create a separate output tree."""
     path = run_dir / SUMMARY_FILENAME
     _atomic_write(path, text)
+    return path
+
+
+def save_prompt_comparison(run_dir: Path, rows: list[dict]) -> Path:
+    """Save the schedule through this run, so an interrupted comparison remains useful."""
+    path = run_dir / "prompt-comparison.json"
+    report = {"schema_version": 1, "runs": rows, "pass_rates": comparison_rates(rows)}
+    _atomic_write(path, json.dumps(report, indent=2) + "\n")
     return path
 
 

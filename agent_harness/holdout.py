@@ -16,12 +16,12 @@ from uuid import uuid4
 from .config import deep_merge, resolve_agent
 from .fidelity import call_numbers, fidelity_results
 from .fastcalo_sources import project_root, source_entries
-from .fastcalo_validation import execution_stage
+from .fastcalo_validation import classify_failure, execution_stage
 from .experiment_environment import ExperimentEnvironment, _copy_files, _managed_path, _private_directory, _write_json
 from .holdout_numerical import MAX_CAPTURE, compare_all, read_all
-from .processes import _linux_process, _matches, track_process
+from .processes import _linux_process, _matches
 from .run_deadline import RUN_TIMEOUT_REASON, RunDeadline, RunTimeout
-from .validation import _stop_process_group
+from .validation import DEFAULT_SIMULATION_TIMEOUT, SimulationTimeout, wait_for_worker
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -138,11 +138,12 @@ def build_artifacts(build):
 
 def resolve_holdout(config, exp):
     settings = {"enabled": False, "suite_id": "fastcalo-private-v1", "agent_feedback": "none",
-                "timeout_seconds": 1800, "fidelity_calls": [1, 2]}
+                "timeout_seconds": 1800, "fidelity_calls": [1, 2],
+                "simulation_timeout_seconds": DEFAULT_SIMULATION_TIMEOUT}
     for owner in (config.get("defaults") or {}, resolve_agent(config, exp), exp):
         value = owner.get("holdout_validation", {})
         if not isinstance(value, dict) or set(value) - set(settings):
-            raise ValueError("holdout_validation supports only enabled, suite_id, agent_feedback, timeout_seconds, fidelity_calls")
+            raise ValueError("holdout_validation supports only " + ", ".join(settings))
         settings = deep_merge(settings, value)
     if type(settings["enabled"]) is not bool:
         raise ValueError("holdout_validation.enabled must be a boolean")
@@ -153,8 +154,9 @@ def resolve_holdout(config, exp):
         raise ValueError("Invalid holdout_validation.suite_id")
     if settings["agent_feedback"] != "none":
         raise ValueError("Private benchmark feedback must be none")
-    if type(settings["timeout_seconds"]) is not int or settings["timeout_seconds"] < 1:
-        raise ValueError("holdout_validation.timeout_seconds must be a positive integer")
+    for name in ("timeout_seconds", "simulation_timeout_seconds"):
+        if type(settings[name]) is not int or settings[name] < 1:
+            raise ValueError(f"holdout_validation.{name} must be a positive integer")
     return settings
 
 
@@ -255,6 +257,7 @@ class HoldoutValidation:
 
     def planned(self):
         return {"schema_version": 1, "suite_id": self.settings["suite_id"], "status": "planned",
+                "simulation_timeout_seconds": self.settings.get("simulation_timeout_seconds", DEFAULT_SIMULATION_TIMEOUT),
                 "fidelity_calls": self.fidelity_calls,
                 "case_count": 1, "events_per_case": 1, "agent_feedback": "none",
                 "stage": "after_final_attempt", "maximum_absolute_error": None, "coverage": "unavailable"}
@@ -269,7 +272,7 @@ class HoldoutValidation:
 
     def run(self, run_dir, *, deadline: RunDeadline | None = None, candidate_sha256=None):
         result = {**self.planned(), "status": "failed", "errors": [], "exit_code": None,
-                  "execution_started": False}
+                  "execution_started": False, "numerical_status": "unavailable"}
         phase = "preparation"
         started = time.monotonic()
         limit = self.settings["timeout_seconds"]
@@ -341,23 +344,11 @@ class HoldoutValidation:
                     remaining()
                     proc = subprocess.Popen(command, cwd=self.workspace, env=env, stdin=subprocess.DEVNULL,
                                             stdout=out, stderr=err, start_new_session=True, close_fds=True)
-                    try:
-                        if label == "run":
-                            result["execution_started"] = True
-                        track_process(proc); self.environment.track(proc)
-                        return proc.wait(timeout=remaining())
-                    except subprocess.TimeoutExpired:
-                        if run_limited:
-                            raise RunTimeout() from None
-                        raise TimeoutError(f"Private benchmark timed out after {limit} seconds") from None
-                    finally:
-                        try:
-                            _stop_process_group(proc)
-                        except OSError:
-                            result["process_cleanup"] = {"status": "failed"}
-                            raise
-                        else:
-                            result["process_cleanup"] = {"status": "completed"}
+                    if label == "run":
+                        result["execution_started"] = True
+                    return wait_for_worker(proc, self.environment, remaining, result,
+                                           "omp_simulation" if label == "run" else "omp_build",
+                                           simulation_limit=result["simulation_timeout_seconds"] if label == "run" else None)
             # The build document contains no event index, seed, nonce or targets.
             command, env = self.environment.holdout_launch(frozen, visible_build, build, build_output, observer,
                                                            document, scratch, WORKER)
@@ -379,8 +370,11 @@ class HoldoutValidation:
             if result["exit_code"] == 0:
                 phase = "capture"
             else:
-                phase = execution_stage(directory / "run-stderr.txt", directory / "run-stdout.txt")
+                phase = execution_stage(directory / "run-stderr.txt", directory / "run-stdout.txt",
+                                        process_exit=result["exit_code"])
             result["execution_status"] = "passed" if result["exit_code"] == 0 else "failed"
+            result["capture_status"] = "invalid"
+            result.update(stdout_file=str(directory / "run-stdout.txt"), stderr_file=str(directory / "run-stderr.txt"))
             _managed_path(output, output / "capture.jsonl")
             capture = output / "capture.jsonl"
             if capture.stat().st_size > MAX_CAPTURE:
@@ -414,23 +408,15 @@ class HoldoutValidation:
                           capture_sha256=digest_file(capture), source_tree_sha256=tree_digest(rows))
             result["binary_sha256"] = artifacts[0]["sha256"]
             result["build_artifacts_sha256"] = tree_digest(artifacts)
-            result.update(stdout_file=str(directory / "run-stdout.txt"), stderr_file=str(directory / "run-stderr.txt"),
-                          comparison_file=str(directory / "comparison.json"))
-            if result["exit_code"] != 0:
-                phase = execution_failure
-            elif comparison["capture_status"] != "complete":
-                phase = "capture"
-            elif comparison["offload_status"] != "verified":
-                phase = "offload"
-            elif not result["calls"] or any("error" in row for row in result["calls"]):
-                phase = "capture"
-            else:
-                phase = "comparison"
+            result["comparison_file"] = str(directory / "comparison.json")
+            phase = comparison.get("failure_stage", "comparison")
         except KeyboardInterrupt:
             result.update(status="interrupted", errors=["Private evaluation interrupted"])
         except RunTimeout:
             result.update(status="timeout", timeout_scope="run", reason=RUN_TIMEOUT_REASON,
                           errors=[RUN_TIMEOUT_REASON])
+        except SimulationTimeout as exc:
+            result.update(status="timeout", timeout_scope="simulation", reason=str(exc), errors=[str(exc)])
         except TimeoutError as exc:
             result.update(status="timeout", reason=str(exc), errors=[str(exc)])
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
@@ -445,12 +431,14 @@ class HoldoutValidation:
             # diagnostics and comparison details in the controller's report.
             if phase == "source_freeze":
                 result["reason"] = result["errors"][0]
+            classify_failure(result, result.get("calls", ()))
         result["fidelity_tests"] = fidelity_results("private", self.fidelity_calls, result)
         if result["status"] == "passed" and any(
                 t["enabled"] and t["status"] != "passed" for t in result["fidelity_tests"].values()):
             result["status"] = "failed"
             result["failure_stage"] = "comparison"
             result["errors"].append("Missing or failed required private fidelity checks")
+            classify_failure(result, result["calls"])
         result["duration_seconds"] = round(time.monotonic() - started, 3)
         result["report_file"] = str(directory / "metadata.json")
         if directory.is_dir():
@@ -504,7 +492,8 @@ def main(argv=None):
             _write_json(directory / "evaluation.json", result)
             print(json.dumps({key:result.get(key) for key in
                               ("suite_id","status","case_count","events_per_case","maximum_absolute_error",
-                               "execution_started","failure_stage","reason","fidelity_tests","report_file")}))
+                               "execution_started","failure_stage","failure_category","numerical_status",
+                               "reason","fidelity_tests","report_file")}))
             return 0 if result["status"] == "passed" else 1
         from .holdout_prepare import prepare_suite
         result = prepare_suite(args)

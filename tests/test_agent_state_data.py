@@ -32,6 +32,16 @@ class StateDataTests(unittest.TestCase):
         return {"type": "assistant", "sessionId": session,
                 "message": {"id": identity, "content": [{"type": "text", "text": text}]}}
 
+    def test_fragment_times_use_last_event_and_never_enter_text(self):
+        self.save(self.metadata(created_utc="2026-12-22T19:00:00+00:00", public_progress={"first_public_pass_seconds": 24}))
+        self.write(self.run / "stdout.txt", [
+            dict(self.assistant(), timestamp="2026-12-22T19:00:01Z"),
+            dict(self.assistant(text="Compile"), timestamp="2026-12-22T19:00:04Z")])
+        row, = read_run(self.run)
+        self.assertEqual(row.provenance[1]["timestamp"] - row.provenance[0]["timestamp"], 4)
+        self.assertEqual(row.metadata["first_public_pass_seconds"], 24)
+        self.assertNotIn("2026-12", str(row.texts))
+
     def test_transcript_precedence_fragment_merge_and_continuation_dedup(self):
         transcript = self.run / "telemetry" / "s.jsonl"
         user = {"type": "user", "sessionId": "s", "uuid": "u", "message": {"content": self.prompt.read_text()}}
@@ -102,6 +112,21 @@ class StateDataTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual({r.group_id for r in rows}, {self.run.name})
         self.assertEqual([r.metadata["session_ids"] for r in rows], [["s1"], ["s2"]])
+
+    def test_session_events_stay_with_their_own_validation(self):
+        child = self.run / "continue-1"
+        self.write(self.run / "stdout.txt", [self.assistant(session="s1")])
+        self.write(child / "stdout.txt", [self.assistant(session="s2")])
+        first = self.metadata(created_utc=1700000000, finished_utc=1700000010, status="timeout",
+                              validation={"status":"failed", "duration_seconds":1})
+        last = self.metadata(run_dir=str(child), created_utc=1700000020, finished_utc=1700000030,
+                             validation={"status":"passed", "duration_seconds":2})
+        self.save(self.metadata(attempts=[first, last], public_progress={"first_public_pass_seconds":34}))
+        before, after = read_run(self.run)
+        self.assertEqual([e["kind"] for e in before.metadata["timeline"]], ["timeout","public"])
+        self.assertEqual([e["kind"] for e in after.metadata["timeline"]], ["continuation","public","finished"])
+        self.assertIsNone(before.metadata["first_public_pass_seconds"])
+        self.assertEqual(after.metadata["first_public_pass_seconds"], 34)
 
     def test_missing_continuation_is_not_silently_stitched(self):
         self.write(self.run / "stdout.txt", [self.assistant()])

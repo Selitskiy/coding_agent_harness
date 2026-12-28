@@ -10,6 +10,7 @@ import sys
 
 from .data import CODE_FEATURES, RESULT_FEATURES, discover, load_boundary_file, read_run
 from .code_changes import aggregation_config
+from .diagnostics import DiagnosticOptions, add_diagnostic_flags
 from .fragments import new_preparation, write_message_fragments
 
 
@@ -24,7 +25,8 @@ def _positive(value):
     return number
 
 
-def prepare(args) -> dict:
+def prepare(args, *, report_roots=None) -> dict:
+    """For reports, build the selected samples in memory without replacing saved fragments."""
     import torch
     from .embeddings import HashEncoder, SentenceEncoder
     from .result_boundaries import DEFAULT_REFERENCE, FastCaloResultBoundary
@@ -67,7 +69,8 @@ def prepare(args) -> dict:
     preparation = new_preparation()
     fragment_exports = []
     selected_runs = 0
-    for root in discover(args.results_dir.resolve(), args.run):
+    roots = discover(args.results_dir.resolve(), args.run) if report_roots is None else report_roots
+    for root in roots:
         if args.limit_runs and selected_runs >= args.limit_runs:
             break
         previous_code_config = dict(code_boundary.config) if code_boundary else None
@@ -103,6 +106,10 @@ def prepare(args) -> dict:
                 sample["notes"].append("Prefix truncated explicitly; terminal supervision disabled for this sample")
             run_samples.append(sample)
             adapters[trajectory.metadata["adapter_kind"]] += 1
+        samples.extend(run_samples)
+        selected_runs += 1
+        if report_roots is not None:
+            continue
         exported = write_message_fragments(root, trajectories, [len(s["x"]) for s in run_samples],
                                            preparation, encoder.config)
         fragment_exports.append(exported)
@@ -116,8 +123,6 @@ def prepare(args) -> dict:
                 "observations": entry["observations"],
                 "embedded_observations": entry["embedded_observations"],
             }
-        samples.extend(run_samples)
-        selected_runs += 1
         print(f"prepared {root.name}: {sum(len(t.texts) for t in trajectories)} observations; "
               f"fragments: {exported['file']}", flush=True)
     if not samples:
@@ -134,6 +139,8 @@ def prepare(args) -> dict:
                                 "logged_code_changes_and_fastcalo_cells" if result_boundary else "logged_change_and_validation_proxies"),
             "preparation": preparation, "fragment_exports": fragment_exports,
             "skipped": skipped}
+    if report_roots is not None:
+        return data
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(data, args.output)
     summary = {"schema_version": 1, "dataset": str(args.output), "runs": selected_runs,
@@ -245,17 +252,19 @@ def parser() -> argparse.ArgumentParser:
     compare.add_argument("second", help="Second run ID")
     compare.add_argument("--states", type=Path, default=ARTIFACTS / "states.pt")
     compare.add_argument("--max-points", type=_positive, default=512, help="Bound DTW cost by explicitly resampling long paths")
-    visual = commands.add_parser("visualize", help="Plot shared PCA trajectories, prediction errors and aligned pair distances")
+    visual = commands.add_parser("visualize", help="Plot PCA trajectories, prediction errors and final-state or pair distances")
     visual.add_argument("--states", type=Path, default=ARTIFACTS / "states.pt")
     visual.add_argument("--output", type=Path, default=ARTIFACTS / "trajectories.html",
                         help="Standalone .html or static .png, .svg, .pdf; also writes full coordinates and projection metadata")
     visual.add_argument("--run", action="append", dest="run_ids",
                         help="Exact exported run ID; repeat to select runs. Default: all exported runs")
     visual.add_argument("--max-points", type=_positive, default=512,
-                        help="Display limit per run; PCA and CSV retain all states")
-    visual.add_argument("--time-axis", choices=("observation", "progress"), default="observation")
-    visual.add_argument("--distance-alignment", choices=("progress", "dtw", "index", "none"),
-                        help="Distance curve: default progress for exactly two trajectories, otherwise none; dtw also adds a correspondence heatmap")
+                        help="Display limit for PCA paths and prediction errors. Final-state distance uses every state.")
+    visual.add_argument("--time-axis", choices=("observation", "progress", "elapsed"), default="observation",
+                        help="Horizontal axis for prediction error and distance to the final state")
+    visual.add_argument("--distance-alignment", choices=("final", "progress", "dtw", "index", "none"),
+                        help="Defaults to final for one trajectory, progress for two, none for more. "
+                             "Final uses --time-axis. DTW also adds a correspondence heatmap.")
     visual.add_argument("--distance-points", type=_positive, default=201,
                         help="Common interpolation-grid size for progress distance (default 201)")
     visual.add_argument("--dtw-max-points", type=_positive, default=512,
@@ -265,6 +274,20 @@ def parser() -> argparse.ArgumentParser:
     visual.add_argument("--title", default="Agent-state trajectories")
     visual.add_argument("--dpi", type=_positive, default=160, help="Resolution of static raster output")
     visual.add_argument("--threads", type=_positive, default=1)
+    add_diagnostic_flags(visual)
+    report = commands.add_parser("report", help="Compare completed runs, validation, timing and state trajectories")
+    selection = report.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--run", action="append", help="Run-folder glob, repeat to combine selections")
+    selection.add_argument("--comparison", type=Path, help="Cumulative prompt-comparison.json or replay summary")
+    selection.add_argument("--group", help="Prompt comparison group ID")
+    source = report.add_mutually_exclusive_group()
+    source.add_argument("--states", type=Path, help="Existing trajectories exported with one checkpoint")
+    source.add_argument("--checkpoint", type=Path, help="Compute states from saved runs offline with this checkpoint")
+    report.add_argument("--results-dir", type=Path, default=ROOT / "results")
+    report.add_argument("--output", type=Path, default=ARTIFACTS / "experiment-report.html")
+    report.add_argument("--threads", type=_positive, default=1)
+    add_diagnostic_flags(report)
+    report.add_argument("--watch-until", type=Path, help="With --group, refresh after each run until this exit file exists")
     commands.add_parser("smoke-test", help="Run the supplied draft's 78 synthetic architecture checks")
     return p
 
@@ -275,6 +298,9 @@ def main(argv=None) -> int:
     try:
         if args.command == "prepare":
             result = prepare(args)
+        elif args.command == "report":
+            from .experiment_report import generate_report
+            result = generate_report(args)
         elif args.command == "train":
             from .training import load_dataset, train
             values = vars(args).copy()
@@ -295,6 +321,7 @@ def main(argv=None) -> int:
                                       max_points=args.max_points, time_axis=args.time_axis,
                                       results_dir=args.results_dir, title=args.title,
                                       dpi=args.dpi, threads=args.threads,
+                                      diagnostics=args.diagnostics, options=DiagnosticOptions.from_args(args),
                                       distance_alignment=args.distance_alignment,
                                       distance_points=args.distance_points, dtw_max_points=args.dtw_max_points)
         else:
@@ -302,6 +329,8 @@ def main(argv=None) -> int:
             smoke_test()
             return 0
         print(json.dumps(result, indent=2, allow_nan=False))
+        if args.command == "report" and result.get("state_error"):
+            return 1
         return 0
     except ImportError as exc:
         p.exit(2, f"Missing optional dependency: {exc}. Install .[state-model] for model commands.\n")

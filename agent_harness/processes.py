@@ -501,8 +501,10 @@ class ProcessRun:
             raise ProcessCleanupError("A harness process scope is already active in this process")
         self._ensure_directory()
         with self._lock():
+            started = time.monotonic()
             self.report = ({"status": "skipped", "scope": str(self.root), "grace_seconds": self.grace}
                            if self.skip_cleanup else self._cleanup())
+            self.report["duration_seconds"] = round(time.monotonic() - started, 3)
             owner = _process(os.getpid())
             if owner is None:
                 raise ProcessCleanupError("Cannot establish the current harness process identity")

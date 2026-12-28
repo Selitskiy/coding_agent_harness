@@ -1,2 +1,8 @@
 # CUDA 12.1 build for the GPU host. See agent_state_model/README.md for the wheel index.
 torch==2.4.1+cu121
+
+# Tested with the CUDA 12.1 PyTorch build for both semantic encoders.
+sentence-transformers==5.1.2
+transformers==4.57.6
+tokenizers==0.22.2
+huggingface-hub==0.36.2

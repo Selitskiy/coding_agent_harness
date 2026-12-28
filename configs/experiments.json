@@ -105,7 +105,7 @@
   "experiments": [
     {
       "name": "fastcalo-claude",
-      "repeat": 3,
+      "repeat": 1,
       "final_validation_reserve_seconds": 1800,
       "agent": "claude",
       "model": "ripple-65b-preview-nvfp4",
@@ -152,6 +152,7 @@
       "validation": {
         "fastcalo_toolchain": "./validation/fastcalo_toolchain.json",
         "fidelity_calls": [1, 2],
+        "simulation_timeout_seconds": 300,
         "timeout_seconds": 1800
       },
       "holdout_validation": {
@@ -159,6 +160,7 @@
         "fidelity_calls": [1, 2],
         "suite_id": "fastcalo-private-v1",
         "agent_feedback": "none",
+        "simulation_timeout_seconds": 300,
         "timeout_seconds": 1800
       },
       "max_continue_loops": 10

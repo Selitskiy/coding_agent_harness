@@ -22,6 +22,62 @@ class DistanceTests(unittest.TestCase):
     def values(self, items):
         return torch.tensor(items, dtype=torch.float64).reshape(-1, 1)
 
+    def test_observation_speed_regression_stagnation_and_return(self):
+        from agent_state_model.comparison import final_distance_series
+        path = self.values([0, 2, 0, 0, 4])
+        report = final_distance_series(path, provenance=[{"timestamp": t} for t in (1, 3, 8, 11, 12)],
+                                       first_public_pass_seconds=27.)
+        rows, summary = report["records"], report["summary"]
+        self.assertEqual(rows[1]["velocity_per_second"], 1)
+        self.assertEqual(rows[2]["distance_change"], 2)
+        self.assertEqual(rows[2]["recurrence_observation"], 0)
+        self.assertIsNone(rows[3]["recurrence_observation"])
+        self.assertEqual(summary["recurrence_count"], 1)
+        self.assertEqual(summary["regression_steps"], 1)
+        self.assertEqual(summary["longest_stagnation_steps"], 2)
+        self.assertEqual(summary["longest_stagnation_seconds"], 8)
+        self.assertAlmostEqual(summary["mean_velocity_per_second"], 8/11)
+        self.assertEqual(summary["first_public_pass_seconds"], 27.)
+        result = final_distance_series(path, provenance=[{}, {"timestamp":2}, {"timestamp":1}, {}, {}])
+        self.assertIsNone(result["summary"]["mean_velocity_per_second"])
+        self.assertIsNone(result["summary"]["longest_stagnation_seconds"])
+        self.assertEqual(result["summary"]["longest_stagnation_steps"], 2)
+
+    def test_final_distance_uses_all_dimensions_and_original_path(self):
+        from agent_state_model.comparison import final_distance_series
+        h = torch.tensor([[0., 0., 0., 0.], [0., 0., 0., 4.], [3., 0., 0., 0.]])
+        result = final_distance_series(h, "progress")
+        self.assertEqual(result["space"], "original_hidden")
+        self.assertEqual(result["reference_observation"], 2)
+        self.assertEqual([r["position"] for r in result["records"]], [0., .5, 1.])
+        self.assertEqual([r["distance"] for r in result["records"]], [3., 5., 0.])
+        summary = result["summary"]
+        self.assertEqual(summary["initial_distance"], 3.)
+        self.assertEqual(summary["final_distance"], 0.)
+        self.assertEqual(summary["maximum_distance"], 5.)
+        self.assertEqual(summary["maximum_observation"], 1)
+        self.assertEqual(summary["maximum_position"], .5)
+        self.assertAlmostEqual(summary["mean_distance"], 8 / 3)
+        self.assertEqual(summary["total_path_length"], 9.)
+        self.assertAlmostEqual(summary["path_efficiency"], 1 / 3)
+
+    def test_final_singleton_constant_closed_and_straight_paths(self):
+        from agent_state_model.comparison import final_distance_series
+        for items in ([5], [5, 5, 5]):
+            result = final_distance_series(self.values(items))
+            self.assertEqual(result["summary"]["total_path_length"], 0.)
+            self.assertIsNone(result["summary"]["path_efficiency"])
+            self.assertEqual(result["summary"]["maximum_observation"], 0)
+            self.assertEqual(result["records"][0]["progress"], 0.)
+            json.dumps(result, allow_nan=False)
+        for items, efficiency in (([2, 5, 2], 0.), ([2, 3, 4], 1.)):
+            result = final_distance_series(self.values(items))
+            self.assertEqual(result["summary"]["path_efficiency"], efficiency)
+        with self.assertRaisesRegex(ValueError, "finite"):
+            final_distance_series(self.values([1, float("nan")]))
+        with self.assertRaisesRegex(ValueError, "time-axis"):
+            final_distance_series(self.values([1]), "index")
+
     def test_dtw_preserves_one_to_many_and_many_to_one_matches(self):
         from agent_state_model.comparison import dtw_alignment, _dtw
         a, b = self.values([0, 1, 2, 2]), self.values([0, 1, 1, 1, 2])
@@ -120,22 +176,81 @@ class DistanceRenderingTests(unittest.TestCase):
             ("dtw", [self.row("a", range(8)), self.row("b", range(14))], {"dtw_max_points": 3}),
             ("progress", self.rows, {"distance_points": 7}),
             ("index", self.rows, {}),
+            ("final", [self.row("a", range(13))], {"time_axis": "progress"}),
         ):
             self.save(rows)
             output = self.root / "interaction.html"
             visualize_states(self.states, output, distance_alignment=mode, max_points=7, **options)
             yield self.payload(output)
 
+    @unittest.skipUnless(importlib.util.find_spec("plotly"), "optional Plotly not installed")
+    def test_final_default_csv_json_and_truncated_source_links(self):
+        from agent_state_model.visualization import visualize_states
+        row = self.row("one", [1, 5, 3, 0])
+        row["metadata"]["truncated"] = True
+        row["provenance"][1]["code_changes"] = [
+            {"confidence": "heuristic", "paths": ["src/a.cpp"], "result": {"source": "stdout.txt", "line": 11}}]
+        self.save([self.rows[0], row])
+        (self.root / "one").mkdir()
+        (self.root / "one/stdout.txt").touch()
+        output = self.root / "final.html"
+        result = visualize_states(self.states, output, run_ids=["one"], max_points=2, results_dir=self.root)
+        self.assertEqual(result["distance"]["alignment"], "final")
+        self.assertEqual(result["distance"]["positions"], 4)
+        self.assertEqual(result["distance"]["run_ids"], ["one"])
+        self.assertEqual(result["distance"]["truncated"], [True])
+        self.assertIn("Distance to final exported state", output.read_text())
+        self.assertNotIn("Distance pair:", output.read_text())
+        payload = self.payload(output)
+        self.assertEqual(len(payload["highlights"]), 4)
+        self.assertEqual(len(payload["runs"][0]["points"]), 2)
+        self.assertFalse(payload["runs"][0]["label"].startswith("A: "))
+        extra = payload["runs"][0]["extra_points"]["1"]
+        self.assertEqual(extra["code_changes"][0]["paths"], ["src/a.cpp"])
+        self.assertEqual(extra["source_href"], "one/stdout.txt")
+        metadata = json.loads(output.with_suffix(".json").read_text())["distance"]
+        self.assertEqual(metadata["records"], payload["distance"]["records"])
+        self.assertEqual(metadata["summary"]["maximum_observation"], 1)
+        with output.with_suffix(".distance.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([float(r["distance"]) for r in rows], [1., 5., 3., 0.])
+        self.assertEqual([int(r["position"]) for r in rows], list(range(4)))
+        self.assertEqual(rows[1]["reference_observation"], "3")
+        self.assertEqual(rows[1]["line"], "11")
+        self.assertEqual(rows[1]["truncated"], "True")
+        self.assertEqual(float(rows[1]["total_path_length"]), 9.)
+        visualize_states(self.states, output, run_ids=["one"], distance_alignment="none")
+        self.assertFalse(output.with_suffix(".distance.csv").exists())
+        self.assertIsNone(self.payload(output)["distance"])
+
+    @unittest.skipUnless(importlib.util.find_spec("plotly"), "optional Plotly not installed")
+    def test_final_cli_selection_and_three_runs_default(self):
+        from agent_state_model.cli import parser
+        from agent_state_model.visualization import visualize_states
+        args = parser().parse_args(["visualize", "--run", "a", "--distance-alignment", "final"])
+        self.assertEqual(args.distance_alignment, "final")
+        output = self.root / "selection.html"
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            visualize_states(self.states, output, distance_alignment="final")
+        self.save(self.rows + [self.row("c", [0])])
+        self.assertIsNone(visualize_states(self.states, output)["distance"])
+        self.save([self.row("c", [0])])
+        result = visualize_states(self.states, output)
+        self.assertEqual(result["distance"]["alignment"], "final")
+        self.assertIsNone(result["distance"]["summary"]["path_efficiency"])
+
     @unittest.skipUnless(importlib.util.find_spec("plotly") and shutil.which("node"), "optional Plotly and Node.js needed for JS interaction checks")
     def test_javascript_distance_selection_contract(self):
+        from agent_state_model.dashboard import DASHBOARD_SCRIPT
         from agent_state_model.visualization import _CLICK_SCRIPT
         harness = Path(__file__).with_name("agent_state_distance_interaction.js")
         script = ("const input=JSON.parse(require('fs').readFileSync(0,'utf8'));"
                   "const check=require(process.argv[1]);"
                   "process.stdout.write(JSON.stringify(check(input.script,input.payload)));")
         for payload in self.interaction_payloads():
+            source = _CLICK_SCRIPT + (DASHBOARD_SCRIPT if payload.get("diagnostics") else "")
             result = subprocess.run([shutil.which("node"), "-e", script, str(harness)],
-                                    input=json.dumps({"script": _CLICK_SCRIPT, "payload": payload}),
+                                    input=json.dumps({"script": source, "payload": payload}),
                                     text=True, capture_output=True, check=True)
             self.assertTrue(json.loads(result.stdout)["passed"])
 

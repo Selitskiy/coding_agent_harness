@@ -28,15 +28,23 @@ std::atomic<unsigned long> all_submits{0};
 std::atomic<unsigned long long> all_devices{0};
 std::atomic<unsigned long> runtime_submits{0};
 std::atomic<unsigned long long> runtime_devices{0};
+enum class BackendState { ready, entered, forwarding, forwarded, returned };
 struct Context {
   Chain0_Args* args;
   int count = -1;
-  bool count_observed = false, device_copy = false;
+  unsigned count_copies = 0;
+  bool device_copy = false;
+  BackendState state = BackendState::ready;
   const char* backend_namespace = nullptr;
+  Chain0_Args* backend_args = nullptr;
+  const void* random_input = nullptr;
+  int hits = 0;
   std::string input;
   std::atomic<unsigned long> submits{0};
   std::atomic<unsigned long long> devices{0};
   std::atomic<unsigned long> runtime_submits{0};
+  unsigned long inner_submits = 0, inner_runtime_submits = 0;
+  unsigned inner_copies = 0;
 };
 thread_local Context* active = nullptr;
 std::map<ompt_id_t, Context*>& targets() {
@@ -84,7 +92,7 @@ __attribute__((constructor)) void start() {
 void observe_count(void* dst, const void* src, size_t bytes, bool device_copy) {
   if (getpid() == owner && active && src == active->args->hitcells_ct && bytes == sizeof(int)) {
     std::memcpy(&active->count, dst, sizeof(int));
-    active->count_observed = true;
+    ++active->count_copies;
     active->device_copy = device_copy;
   }
 }
@@ -211,24 +219,52 @@ extern "C" int omp_target_memcpy(void* dst, const void* src, size_t bytes, size_
 namespace {
 using SimulateHits = void (*)(float, int, Chain0_Args&);
 
-// OpenMP ports may retain the original namespace or export a dedicated one.
-// Both entry points share a single observation slot in each host call.
+std::string capture_input(float energy, int nhits, Chain0_Args& args) {
+  auto hash = random_hash(args, nhits);
+  char text[2048];
+  int length = std::snprintf(text, sizeof(text),
+    "{\"energy_per_hit\":%.9g,\"nhits\":%d,\"calo_sample\":%d,\"pdg_id\":%d,\"charge\":%.17g,\"phi_symmetric\":%s,\"ncells\":%lu,\"extrap_weight\":%.9g,\"extrapolation\":[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],\"rng_sha256\":\"%s\"}",
+    static_cast<double>(energy), nhits, args.cs, args.pdgId, args.charge,
+    args.is_phi_symmetric ? "true" : "false", args.ncells, static_cast<double>(args.extrapWeight),
+    args.extrapol_eta_ent, args.extrapol_phi_ent, args.extrapol_r_ent, args.extrapol_z_ent,
+    args.extrapol_eta_ext, args.extrapol_phi_ext, args.extrapol_r_ext, args.extrapol_z_ext, hash.c_str());
+  if (length < 0 || static_cast<size_t>(length) >= sizeof(text)) fatal("input context overflow");
+  return text;
+}
+
+// One logical backend per host call. An OpenMP compatibility wrapper may
+// delegate once to the other ABI while its own stack frame is still active.
 void observe_backend(SimulateHits real, const char* name, float energy, int nhits, Chain0_Args& args) {
-  if (getpid() == owner && active) {
-    if (active->backend_namespace) fatal("ambiguous kernel invocation");
-    active->backend_namespace = name;
-    auto hash = random_hash(args, nhits);
-    char text[2048];
-    int length = std::snprintf(text, sizeof(text),
-      "{\"energy_per_hit\":%.9g,\"nhits\":%d,\"calo_sample\":%d,\"pdg_id\":%d,\"charge\":%.17g,\"phi_symmetric\":%s,\"ncells\":%lu,\"extrap_weight\":%.9g,\"extrapolation\":[%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g],\"rng_sha256\":\"%s\"}",
-      static_cast<double>(energy), nhits, args.cs, args.pdgId, args.charge,
-      args.is_phi_symmetric ? "true" : "false", args.ncells, static_cast<double>(args.extrapWeight),
-      args.extrapol_eta_ent, args.extrapol_phi_ent, args.extrapol_r_ent, args.extrapol_z_ent,
-      args.extrapol_eta_ext, args.extrapol_phi_ext, args.extrapol_r_ext, args.extrapol_z_ext, hash.c_str());
-    if (length < 0 || static_cast<size_t>(length) >= sizeof(text)) fatal("input context overflow");
-    active->input = text;
+  if (getpid() != owner || !active) return real(energy, nhits, args);
+  Context& call = *active;
+  if (call.state == BackendState::ready) {
+    call.state = BackendState::entered;
+    call.backend_namespace = name;
+    call.backend_args = &args;
+    call.random_input = args.rand;
+    call.hits = nhits;
+    call.input = capture_input(energy, nhits, args);
+    real(energy, nhits, args);
+    if (call.state == BackendState::forwarded &&
+        (call.submits != call.inner_submits || call.runtime_submits != call.inner_runtime_submits ||
+         call.count_copies != call.inner_copies))
+      fatal("ambiguous kernel invocation after forwarding");
+    call.state = BackendState::returned;
+    return;
   }
+  if (call.state != BackendState::entered || std::strcmp(backend, "omp") ||
+      !std::strcmp(call.backend_namespace, name) || call.submits || call.runtime_submits || call.count_copies)
+    fatal("ambiguous kernel invocation");
+  if (&args != call.backend_args || nhits != call.hits || args.rand != call.random_input ||
+      capture_input(energy, nhits, args) != call.input)
+    fatal("changed forwarded simulation input");
+  call.state = BackendState::forwarding;
+  call.backend_namespace = name;
   real(energy, nhits, args);
+  call.inner_submits = call.submits.load();
+  call.inner_runtime_submits = call.runtime_submits.load();
+  call.inner_copies = call.count_copies;
+  call.state = BackendState::forwarded;
 }
 } // namespace
 namespace CaloGpuGeneral_cu {
@@ -250,14 +286,15 @@ void simulate_hits(float energy, int nhits, Chain0_Args& args) {
   using F = void (*)(float, int, Chain0_Args&);
   static F real = next<F>("_ZN14CaloGpuGeneral13simulate_hitsEfiR11Chain0_Args");
   if (getpid() != owner) { real(energy, nhits, args); return; }
+  if (active) fatal("recursive host simulation");
   pthread_mutex_lock(&lock);
   if (!output) fatal("call after finalization");
   unsigned long index = calls++;
   pthread_mutex_unlock(&lock);
   Context context{&args};
-  Context* previous = active; active = &context;
+  active = &context;
   real(energy, nhits, args);
-  active = previous;
+  active = nullptr;
   int devices = 0, host = -1;
   if (!std::strcmp(backend, "omp")) {
     using Device = int (*)();
@@ -266,9 +303,9 @@ void simulate_hits(float energy, int nhits, Chain0_Args& args) {
   }
   pthread_mutex_lock(&lock);
   ++returned;
-  if (!context.backend_namespace)
+  if (context.state != BackendState::returned)
     fatal("missing backend simulate_hits call in CaloGpuGeneral_cu or CaloGpuGeneral_omp");
-  if (!context.count_observed || context.count < 0 ||
+  if (!context.count_copies || context.count < 0 ||
       context.count > MAXHITCT || static_cast<unsigned>(context.count) > args.maxhitct || !args.hitcells_E_h)
     fatal("incomplete kernel input/output observation");
   const char* evidence = context.runtime_submits ? "llvm-target-kernel-v18" : "ompt";

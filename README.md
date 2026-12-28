@@ -386,6 +386,78 @@ Terminal output, `terminal_summary.txt`, and `metadata.json` report the mode, pr
 
 Use `kind: "generic"` and provide `parameter_flags` or `parameter_env` maps. The `model` mapping key and `{model}` command token refer to the selected model, including experiment and CLI overrides to the profile's `default_model`. Optionally place `{model}`, `{temperature}`, `{reasoning_effort}`, `{prompt_file}`, and `{run_dir}` tokens in the `command` array; no shell interpolation occurs. Choose `prompt_transport`: `stdin`, `argument`, `file`, or `none`. No hidden automatic flags are added. To pass a *full command string* like `claude-brain -p --allowedTools "Bash" ...`, set `command` to that string and choose `kind: "generic"` and `prompt_transport: "stdin"`; prefer `kind: "claude"` to get structured output and automatic parameter mapping.
 
+### Run FastCalo in a detached tmux session
+
+On a host that keeps user processes alive after SSH logout, run this from the
+repository root with `BRAIN_API_KEY` exported. Adjust the Python path to match
+your environment.
+
+```bash
+tmux -L fastcalo new-session -d -s harness -c "$PWD" '
+  umask 077
+  mkdir -p results || exit 1
+  exec "$HOME/pytorch-env/bin/python" -u -m agent_harness \
+    --config configs/experiments.json --only fastcalo-claude \
+    >> results/fastcalo.log 2>&1
+'
+```
+
+Use `tail -F results/fastcalo.log` to follow the log, including after reconnecting.
+Ctrl+C stops the log viewer. The session closes when the harness exits. Check
+for an active session with `tmux -L fastcalo ls` before starting another run
+that uses the same workspace.
+
+### Compare two initial prompts
+
+Use the same FastCalo experiment for both prompts. To preview two pairs of clean runs, use
+
+```bash
+python -m agent_harness --config configs/experiments.json --only fastcalo-claude \
+  --compare-prompt-file configs/prompts/FastCaloSym_OpenMP_prompt.previous.txt \
+  --repeat 2 --dry-run
+```
+
+Remove `--dry-run` to execute. Start this after any active experiment finishes because the normal startup cleanup and sandbox reset apply to **each** run. The comparison requires `initial_project_tarball` and is incompatible with `--skip-sandbox-cleanup`. Both prompts resolve from the project root. The alternate prompt is the historical version from commit `8f8aaa5` used in the December 27 Inkling and Muse comparisons (SHA-256 prefix `7c201798cdeb`). Both variants use the current validator and the same continuation prompt.
+
+In comparison mode, `repeat` counts pairs. The first pair runs the configured prompt followed by the alternate. The order reverses for each subsequent pair. Every run has a fresh session, restored workspace, and full time budget. Two pairs can use up to 32 hours with the bundled settings. Each run records `prompt_comparison` in its metadata and saves a cumulative `prompt-comparison.json` in its result directory. The last report includes both prompt hashes, archive hashes, outcomes, elapsed times, stage timings, tool counts, and diagnostic counts for all completed runs. Compare agent time separately from cold CUDA baseline cost.
+
+Each row also records `invocation_timeouts`, the final `timeout_scope`, and
+`checks` for the enabled public and private stages. The maximum absolute error
+covers all selected calls and both backends for the public stage. A missing
+measurement leaves that maximum null. The report's `pass_rates` groups results
+by prompt and stage. Each enabled stage counts once per run, including
+timeouts and skipped measurements. A recovered validation can pass even
+when the agent timed out, so check the separate task outcome too.
+
+For experiments with public fidelity checks, each attempt now saves
+`public_progress` in its metadata. The comparison report includes these
+observations in `runs[].progress`. The harness measures elapsed time from
+clean-run startup, including setup and validation. An improvement means a
+new best result for any enabled public call and backend. Passing beats
+failing, then more matching IDs, a complete cell set and lower maximum
+absolute error break ties in that order. Only complete captures contribute
+to the score. Error changes require matching complete cell sets on both
+attempts. The first passing public validation is also an improvement.
+`seconds_since_improvement` stays null until there is an improvement.
+
+For Claude command results, the tracker counts repeated commands and
+identical compiler or runtime error lines within an attempt and against
+the immediately preceding attempt. Counts exclude the first occurrence.
+Repeated lines within one tool result count once. Command and diagnostic
+text stays out of these statistics. The source comparison uses the
+configured start and end snapshots, falling back to consecutive candidate
+hashes. Unchanged endpoints cannot reveal edits that were reverted in between.
+These diagnostics do not change the continuation policy.
+
+After an invocation ends, passing public checks and source integrity stop
+the retry loop even if the agent omitted its completion marker. When enabled,
+the private benchmark follows confirmed cleanup. Agent-reported successes
+while the agent is running cannot trigger this transition. A recovered
+timeout still has a separate conditional outcome.
+
+Generate the [consolidated HTML report](agent_state_model/README.md#experiment-comparison-report)
+from a cumulative comparison file or its group ID.
+
 ### Timeout per clean run
 
 `timeout_seconds` sets one wall-clock limit for each clean run. Set it in the experiment, agent profile, or defaults, in descending order of precedence. The fallback is 900 seconds. Each repetition gets a fresh deadline after startup process cleanup and before environment and project setup.
@@ -397,6 +469,10 @@ With `"repeat": 3`, `"timeout_seconds": 28800`, and `"max_continue_loops": 10`, 
 The optional `final_validation_reserve_seconds` follows the same precedence as `timeout_seconds`. It defaults to zero and must be a nonnegative integer smaller than the run timeout. The bundled experiment reserves 1,800 of 28,800 seconds. Development, including setup, retries and continuations, has up to 27,000 seconds. Once that time is used, no new agent invocation starts. A running agent is stopped and recorded with `timeout_scope: "development"`. After confirmed cleanup and input checks, the harness can use the remaining run time for public and private validation, even if the public comparison fails. Both checks share the remaining time. The reserve does not extend the hard deadline or guarantee either check can finish. Successful recovery after an agent timeout still reports conditional success and a nonzero CLI exit.
 
 On expiry of the hard deadline, the harness stops the active process group, skips further attempts and checks, and saves available results with `status: "timeout"`, `timeout_scope: "run"`, a `timeout_reason`, and `task_status: "failed"`. It proceeds to the next repetition after successful cleanup. A process cleanup failure stops the schedule. The elapsed time can exceed the limit while an in-progress filesystem operation finishes, processes stop, or results are collected and saved.
+
+The bundled FastCalo experiment lets each agent invocation use the remaining development time. Retries and continuations share the same deadline. To cap individual agent processes, set `invocation_timeout_seconds` to a positive integer. It follows the same precedence as `timeout_seconds`. If the invocation limit expires first, the harness stops the process group, records `timeout_scope` as `invocation`, and runs recovery validation when configured. A failed check can resume the same session within `max_continue_loops` and the remaining development budget. A passing check stops development with conditional success, subject to all required checks. The run and development deadlines take precedence over an equal invocation limit.
+
+Managed FastCalo validation and the private benchmark each accept `simulation_timeout_seconds` (default 300). The controller caps each simulation at the smaller of this limit and the remaining validation and run budgets. The public limit also covers the pristine CUDA baseline simulation. Builds use the remaining stage budget. A simulation timeout stops its process group, records the affected backend and keeps any other measurements. The shell validator still uses `FASTCALO_RUN_TIMEOUT_SECONDS`.
 
 ### Continuation attempts
 
@@ -410,7 +486,11 @@ Add these fields to an experiment:
 
 The initial invocation uses `prompt_file`. Without independent validation, an agent invocation stops the loop if it returns an error (nonzero exit code) or its final response contains the case-sensitive success marker. If it exits with code zero and the marker is missing, subsequent invocations use `continue_prompt_file`, up to three additional times in this example. Tell the agent in your prompts to emit the marker in its final response when finished. For structured adapters, markers in tool output, user messages, and earlier assistant messages do not count. Generic JSON output uses its `result` string; generic plain-text output scans stdout because it has no message boundaries. Marker matching accepts a substring, including a marker wrapped in Markdown.
 
-With `validation` configured, the harness checks every agent invocation that exits successfully. A passing check completes the task even when the marker is missing. A failed check can trigger another continuation even when the agent emitted the marker; the next invocation receives validation diagnostics and log paths alongside the continuation prompt. The same `max_continue_loops` limit bounds these attempts. Both prompt paths resolve against the `coding_agent_harness` project directory; for example, `./configs/prompts/task.txt`. All attempts use the same working directory and retain earlier workspace edits. Each continuation uses the time left in the [current run](#timeout-per-clean-run). Agent launch errors, timeouts, nonzero exits, and interruptions stop the loop. Without continuation settings, execution still runs once.
+With `validation` configured, the harness checks every agent invocation that exits successfully. A passing check completes the task even when the marker is missing. A failed check can trigger another continuation even when the agent emitted the marker; the next invocation receives validation diagnostics and log paths alongside the continuation prompt. The same `max_continue_loops` limit bounds these attempts. Both prompt paths resolve against the `coding_agent_harness` project directory; for example, `./configs/prompts/task.txt`. All attempts use the same working directory and retain earlier workspace edits. Each continuation uses the time left in the [current run](#timeout-per-clean-run). Agent launch errors, development or run timeouts, OpenCode background wait timeouts, nonzero exits, and interruptions stop the loop. Without continuation settings, execution still runs once.
+
+If a structured final response ends in a raw tool-call closing tag, the attempt records `status` as `protocol_error` and `agent_protocol_error` as `tool_call_in_final_text`. The harness ignores completion markers in that response and never executes the text. After cleanup it can validate and resume as for an invocation timeout. The next prompt explains the interruption. No private results enter continuation prompts.
+
+Claude stream diagnostics count repeated shell commands and common runtime errors in tool results. After an unsuccessful attempt, `debug_cycle` flags the same error appearing at least three times for one command, or a recurring error alongside unchanged source or at least three repeat commands. Source comparison uses state capture when available and otherwise compares adjacent public candidate hashes. The warning is advisory. It cannot independently stop a run or change a fidelity verdict.
 
 Claude, Codex, and OpenCode continuations resume the exact session started by the first invocation of the current run. The initial invocation starts fresh; each continuation sends its prompt as a new turn in that conversation, including validation feedback when a check failed. Model, provider, permission, and inference options are preserved.
 
@@ -444,9 +524,9 @@ An agent's exit code and completion marker report what the agent said or did. Co
 
 `command` must be a nonempty argv array; no shell is inserted automatically. Explicit relative command paths resolve against the configuration file's directory. Optional `cwd` defaults to the agent's working directory; an explicit relative `cwd` resolves against the configuration file's directory. Optional `env` adds or replaces values inherited from the harness process, separately from agent-only environment overrides. `timeout_seconds` defaults to 900 and must be a positive integer.
 
-The validator runs after each completed agent invocation, including when the completion marker is absent. After an OpenCode background wait timeout or a nonzero exit, the harness runs one recovery check if process cleanup succeeds and time remains. Cleanup sends SIGTERM followed by SIGKILL for surviving group members, even when the main process has already exited. Only validator exit code zero passes. A nonzero validator exit, missing executable, validator timeout, or validator interruption cannot pass. Agent launch failures, structured agent errors, unsuccessful cleanup, and explicit user interruptions skip recovery validation. `--dry-run` describes validation without executing it or creating logs. The bundled FastCalo configuration uses a managed toolchain for both CUDA and OpenMP builds and independent cell-energy comparisons.
+The validator runs after each completed agent invocation, including when the completion marker is absent. After an agent timeout, a malformed tool-call response, or a nonzero exit, the harness runs a recovery check if process cleanup succeeds and time remains. Cleanup sends SIGTERM followed by SIGKILL for surviving group members, even when the main process has already exited. Only validator exit code zero passes. A nonzero validator exit, missing executable, validator timeout, or validator interruption cannot pass. Agent launch failures, structured agent errors, unsuccessful cleanup, and explicit user interruptions skip recovery validation. `--dry-run` describes validation without executing it or creating logs. The bundled FastCalo configuration uses a managed toolchain for both CUDA and OpenMP builds and independent cell-energy comparisons.
 
-When recovery validation passes, the task reports `Conditional Success` and stores `task_status: "conditional_success"`. The original agent `status` and `exit_code` remain unchanged, and the harness CLI still exits nonzero. A completion marker is not required and cannot substitute for a fresh independent check. Recovery validation is capped by both its configured timeout and the remaining run time. It never triggers further continuations. Failed or unavailable recovery validation leaves the task failed.
+When recovery validation passes, the task reports `Conditional Success` and stores `task_status: "conditional_success"`. The original agent `status` and `exit_code` remain unchanged, and the harness CLI still exits nonzero. A completion marker is not required and cannot substitute for a fresh independent check. Recovery validation is capped by both its configured timeout and the remaining run time. Only invocation timeouts and malformed tool-call responses are eligible to resume after failed recovery. Each resume consumes a continuation. Failed or unavailable recovery validation on the final attempt leaves the task failed.
 
 An OpenCode background wait timeout followed by passing recovery validation produces the following root and per-attempt metadata.
 
@@ -465,7 +545,7 @@ An OpenCode background wait timeout followed by passing recovery validation prod
 }
 ```
 
-For a nonzero agent exit, `validation.trigger` is `after_agent_nonzero_exit`. The trigger is also saved in `validation/metadata.json`. These checks validate the current workspace; old logs cannot establish that fresh recovery validation occurred.
+A nonzero agent exit sets `validation.trigger` to `after_agent_nonzero_exit`. A malformed tool call sets it to `after_agent_protocol_error`. The trigger is also saved in `validation/metadata.json`. These checks validate the current workspace; old logs cannot establish that fresh recovery validation occurred.
 
 If an old OpenCode run's workspace is unavailable, an explicit retrospective audit can record historical validation evidence separately:
 
@@ -504,6 +584,7 @@ selects both calls for each event. Configure these two blocks on the experiment.
   "validation": {
     "fastcalo_toolchain": "./validation/fastcalo_toolchain.json",
     "fidelity_calls": [1, 2],
+    "simulation_timeout_seconds": 300,
     "timeout_seconds": 1800
   },
   "holdout_validation": {
@@ -511,6 +592,7 @@ selects both calls for each event. Configure these two blocks on the experiment.
     "fidelity_calls": [1, 2],
     "suite_id": "fastcalo-private-v1",
     "agent_feedback": "none",
+    "simulation_timeout_seconds": 300,
     "timeout_seconds": 1800
   }
 }
@@ -616,6 +698,16 @@ in a failed simulation log is a diagnostic hint (`root_shutdown`). Log text
 cannot determine a pass or exempt a crash. Public regression messages and
 these public diagnostics are available to the next continuation. Private
 reports stay with the controller.
+
+The summary and validation metadata use `failure_category` to distinguish
+`numerical_failure` (cell IDs or energies), `input_mismatch` (source, call
+context or random stream), `offload_failure` (missing device evidence),
+`execution_failure` (build failure or crash), `capture_failure` (unusable
+observation), `infrastructure_failure` (trusted setup or reference) and
+`timeout`. Individual calls and backends retain their own diagnostics when
+several things go wrong. Exit 86 with the observer's fatal diagnostic identifies
+a capture abort. An unusable capture leaves numerical correctness unavailable
+and fails the check. Diagnostic labels never grant a pass or control retries.
 
 #### Standalone shell validator and ROOT setup
 
@@ -841,7 +933,18 @@ Without a validator, a completed agent run is `UNVERIFIED`, including when it em
 
 An optional final benchmark checks one private event against outputs from a separately built, trusted CUDA oracle. It uses the available electron sample (`pdgId=11`, energy `65536`, `etaMin=0.2`), a randomly selected valid nonzero event, and a private nonzero seed different from 42. Each submitted implementation executes exactly **one event once**. The observer captures every returned `CaloGpuGeneral::simulate_hits` call. Both are checked by default, with the cell count and IDs taken from each call’s frozen reference.
 
-The private observer accepts either `CaloGpuGeneral_cu::simulate_hits` or `CaloGpuGeneral_omp::simulate_hits` for the OpenMP port. Each exported host call must invoke exactly one observable backend function with the signature `void simulate_hits(float, int, Chain0_Args&)`. CUDA reference runs use `CaloGpuGeneral_cu`. The observer records the actual `backend_namespace` per call in `observed/capture.jsonl` and the comparator reports it in `comparison.json`. Both OpenMP naming conventions require the same device evidence and numerical agreement.
+The private observer requires one logical simulation per exported host call.
+The OpenMP port can use either `CaloGpuGeneral_cu::simulate_hits` or
+`CaloGpuGeneral_omp::simulate_hits` with the signature
+`void simulate_hits(float, int, Chain0_Args&)`. One entry point may forward
+once to the other while the first call is active. Forwarding must preserve the
+argument object, scalar inputs, random buffer and random-stream digest. A
+wrapper that submits additional kernels or copies a cell count, a recursive
+call, or a second independent backend call fails capture. The implementation
+may launch multiple kernels. Both naming conventions require the same device
+evidence and numerical agreement. CUDA reference runs use only
+`CaloGpuGeneral_cu`. The observer records the innermost `backend_namespace`
+in `observed/capture.jsonl` and the comparator reports it in `comparison.json`.
 
 Prepare the suite from the untouched original source on a machine with accessible NVIDIA devices:
 
@@ -916,7 +1019,8 @@ comparisons retain their individual cell counts and errors.
 In `validation/holdout/metadata.json` and the root `holdout_validation` object,
 `execution_started` records whether the execution worker launched.
 On failure, `failure_stage` identifies `preparation`, `source_freeze`, `build`,
-`execution`, `capture`, `integrity` or `comparison`. Source snapshot failures
+`execution`, `root_shutdown`, `capture`, `input`, `offload`, `reference`,
+`integrity` or `comparison`. Source snapshot failures
 also include a `reason` in the terminal summary and standalone evaluation output.
 
 The controller verifies the ready manifest, observer/worker versions, data/toolchain hashes, and GPU identity before resetting the workspace or launching an agent. Dataset aliases are recorded and accepted only when their targets remain within the input root. A missing or stale reference stops preparation. The coding loop and public validation proceed normally. After the final eligible attempt and confirmed process shutdown, the controller freezes the submitted project and performs a fresh build in a separate namespace. The build receives no private event, seed, capture nonce, or expected outputs. The following execution gets a new private home, readonly source/binary/library mounts, and the private invocation inputs. The build and execution share no writable home state.
@@ -1103,7 +1207,11 @@ fastcalo-claude: completed (exit=0, 123.4s) -> .../results/...
     LOC: UTF-8 text only; excluded files=0; unmeasured files=0
 ```
 
-The final summary separates agent execution, the agent-reported completion marker, independent validation, and task outcome. `SUCCESS` requires a completed agent invocation and passing independent validation. `Conditional Success` requires passing recovery validation after an OpenCode background wait timeout or nonzero exit; its CLI exit remains nonzero, and a `Validation trigger` line identifies the recovery check. Completed runs without validation print `UNVERIFIED`; remaining agent or validation failures print `FAILURE` with the reason. A completion marker alone never establishes task success. The `Agent execution` line shows the last invocation's own status and exit code, including when the aggregate status is `validation_failed`.
+The final summary separates agent execution, the agent-reported completion marker, independent validation, and task outcome. `SUCCESS` requires a completed agent invocation and passing independent validation. `Conditional Success` requires passing recovery validation after an agent timeout, protocol error or nonzero exit. Its CLI exit remains nonzero, and a `Validation trigger` line identifies the recovery check. Completed runs without validation print `UNVERIFIED`; remaining agent or validation failures print `FAILURE` with the reason. A completion marker alone never establishes task success. The `Agent execution` line shows the last invocation's own status and exit code, including when the aggregate status is `validation_failed`.
+
+The `timings` object in root metadata summarizes all invocations, including provider retries. Claude inference uses reported API time, subtracting the preceding session snapshot for known cumulative versions. Tool waits use the union of timestamped tool-call intervals, so parallel waits count once. Missing snapshots or timestamps reduce reported coverage. Unsupported durations are unavailable. API time includes provider and transport overhead. These measurements can overlap and are included in agent time.
+
+The baseline, public and private reports contain `phases` with managed build, simulation, timeout and cleanup details. Builds and simulations are already included in validation and baseline totals. Cleanup records process-group shutdown separately from startup cleanup, which happens before the run deadline starts.
 
 The final elapsed-time line covers the whole task, including all continuation attempts, and displays seconds alongside `HH:MM:SS.mmm`.
 

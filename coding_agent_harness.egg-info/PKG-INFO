@@ -6,10 +6,19 @@ Requires-Python: >=3.10
 Provides-Extra: state-model
 Requires-Dist: torch>=2.4; extra == "state-model"
 Requires-Dist: numpy>=1.26; extra == "state-model"
+Requires-Dist: tree-sitter==0.25.2; extra == "state-model"
+Requires-Dist: tree-sitter-cuda==0.21.2; extra == "state-model"
+Provides-Extra: state-model-code
+Requires-Dist: torch>=2.4; extra == "state-model-code"
+Requires-Dist: numpy>=1.26; extra == "state-model-code"
+Requires-Dist: tree-sitter==0.25.2; extra == "state-model-code"
+Requires-Dist: tree-sitter-cuda==0.21.2; extra == "state-model-code"
 Provides-Extra: state-model-semantic
 Requires-Dist: torch>=2.4; extra == "state-model-semantic"
 Requires-Dist: numpy>=1.26; extra == "state-model-semantic"
-Requires-Dist: sentence-transformers>=3; extra == "state-model-semantic"
+Requires-Dist: packaging>=20; extra == "state-model-semantic"
+Requires-Dist: sentence-transformers<6,>=3; extra == "state-model-semantic"
+Requires-Dist: transformers<5,>=4.41; extra == "state-model-semantic"
 Provides-Extra: state-model-visualization
 Requires-Dist: torch>=2.4; extra == "state-model-visualization"
 Requires-Dist: numpy>=1.26; extra == "state-model-visualization"
