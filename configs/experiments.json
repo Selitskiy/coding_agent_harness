@@ -107,6 +107,11 @@
       "name": "fastcalo-claude",
       "repeat": 1,
       "final_validation_reserve_seconds": 1800,
+      "source_progress_warning": {
+        "directory": "FCS-GPU-Cuda/FastCaloSimAnalyzer",
+        "after_seconds": 1800,
+        "tool_calls": 200
+      },
       "agent": "claude",
       "model": "ripple-65b-preview-nvfp4",
       "initial_project_tarball": "~/FCS-GPU-Cuda.tar",

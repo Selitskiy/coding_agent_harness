@@ -47,6 +47,7 @@ from .validation import (ValidationSpec, describe_validation, resolve_validation
                          validation_protected_paths)
 from .workspace_metrics import WorkspaceSnapshot, unavailable_workspace_changes
 from .source_capture import StateCapture
+from .source_progress import SourceProgress, warning_policy
 from .numerical_summary import attach_result_summaries, attach_validation_summary
 
 
@@ -233,6 +234,8 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
         metadata.update(process_metadata())
     if exp.get("_invocation_timeout") is not None:
         metadata["invocation_timeout_seconds"] = exp["_invocation_timeout"]
+    if exp.get("_source_progress_policy") is not None:
+        metadata["source_progress_warning_policy"] = exp["_source_progress_policy"]
     if comparison := exp.get("_prompt_comparison"):
         metadata["prompt_comparison"] = comparison
         if metadata["prompt_sha256"] != comparison["initial_prompt_sha256"]:
@@ -744,6 +747,7 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("invocation_timeout_seconds must be a positive integer")
     exp["_invocation_timeout"] = limit
+    exp["_source_progress_policy"] = warning_policy(exp)
     reserve = exp.get("final_validation_reserve_seconds", continuation_agent.get("final_validation_reserve_seconds",
                       (config.get("defaults") or {}).get("final_validation_reserve_seconds", 0)))
     if type(reserve) is not int or not 0 <= reserve < timeout:
@@ -1395,8 +1399,11 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
     status = "completed"
     returncode: int | None = None
     exception = None
+    monitor = None
     try:
         with out_path.open("wb") as out, err_path.open("wb") as err:
+            if plan.format == "jsonl" and metadata.get("source_progress_warning_policy"):
+                monitor = SourceProgress(metadata, out_path)
             input_fp = prompt.open("rb") if plan.stdin_prompt else open(os.devnull, "rb")
             with input_fp:
                 deadline.check()
@@ -1416,7 +1423,10 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                     if metadata["adapter_kind"] == "opencode" and metadata[BACKGROUND_WAIT_TIMEOUT_KEY]:
                         returncode = wait_for_opencode(
                             proc, out_path, timeout=timeout,
-                            background_timeout=metadata[BACKGROUND_WAIT_TIMEOUT_KEY], session_id=plan.session_id)
+                            background_timeout=metadata[BACKGROUND_WAIT_TIMEOUT_KEY], session_id=plan.session_id,
+                            on_poll=monitor.poll if monitor else None)
+                    elif monitor:
+                        returncode = monitor.wait(proc, timeout)
                     else:
                         returncode = proc.wait(timeout=timeout)
                 except OpenCodeBackgroundWaitTimeout as exc:
@@ -1458,6 +1468,8 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
     finally:
         metadata.update(status=status, exit_code=returncode, finished_utc=utcnow(),
                         duration_seconds=round(time.monotonic() - start, 3))
+        if monitor and metadata["duration_seconds"] >= monitor.policy["after_seconds"]:
+            monitor.poll(final=True)
         if exception:
             metadata["launch_error"] = exception
         if isolation is not None:

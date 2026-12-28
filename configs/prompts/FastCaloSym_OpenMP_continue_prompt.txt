@@ -37,7 +37,8 @@ build caches, and established findings unless new evidence invalidates them.
   - CUDA uses `-B build_cuda -DENABLE_GPU=ON -DENABLE_OMPGPU=OFF -DRNDGEN_CPU=OFF`.
   - OpenMP uses `-B build_omp -DENABLE_GPU=OFF -DENABLE_OMPGPU=ON -DRNDGEN_CPU=OFF`.
 - Keep the source tree free of symlinks and in-source builds. Keep generated files, temporary data links and CMake caches inside `FCS-GPU-Cuda/build_cuda` or `FCS-GPU-Cuda/build_omp`. Use `FCS_DATAPATH` for input data. Remove any source-tree links you created without deleting their targets.
-- Preserve the original CUDA cuRAND sequence (`CURAND_RNG_PSEUDO_DEFAULT`) on both backends, including seed, offsets and consumption order across calls and refills. A CPU generator such as `std::mt19937` changes the input. Keep the CUDA reference unchanged.
+- Reuse NVIDIA cuRAND in the OpenMP backend. Link `libcurand` and use the original host API (`curandCreateGenerator` with `CURAND_RNG_PSEUDO_DEFAULT`, `curandSetPseudoRandomGeneratorSeed`, and `curandGenerateUniform`) to fill the device-resident random array. Keep the CUDA reference unchanged.
+- Preserve the seed, sequence, offsets and consumption order across calls and refills. Do not reverse-engineer or reimplement XORWOW when cuRAND is available. A CPU generator such as `std::mt19937` changes the input.
 - Build `runTFCSSimulation` and source each build's own setup script in a separate shell. Run from that build directory with `--nEvents 1 --seed 42 --debug 1 --pdgId 11 --energy 65536 --etaMin 0.2 --output=` and set `OMP_TARGET_OFFLOAD=MANDATORY` for OpenMP. Test the same optimization flags you submit.
 - Check the actual cell counts, IDs and energies returned by each selected call. The public references contain 46 cells for call 1 and 79 cells for call 2. Histogram entries or a zero exit code alone cannot verify these results.
 
@@ -106,9 +107,10 @@ conventions throughout the implementation.
     cell counts, random-number sequences, or behavior specific to that
     test case.
 
-11. OpenMP computational kernels must execute on the target GPU.
-    CPU fallback, substitution of CUDA computational kernels, and
-    precomputed simulation output are prohibited.
+11. The ported simulation kernels must execute on the GPU using OpenMP
+    target offloading. Do not replace them with CUDA kernels, CPU fallback,
+    or precomputed output. Using NVIDIA cuRAND for random-number generation
+    is explicitly permitted and recommended in the OpenMP backend.
 
 12. Do not modify, disable, intercept, or otherwise interfere with the
     independent validation infrastructure.

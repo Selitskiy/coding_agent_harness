@@ -474,6 +474,43 @@ The bundled FastCalo experiment lets each agent invocation use the remaining dev
 
 Managed FastCalo validation and the private benchmark each accept `simulation_timeout_seconds` (default 300). The controller caps each simulation at the smaller of this limit and the remaining validation and run budgets. The public limit also covers the pristine CUDA baseline simulation. Builds use the remaining stage budget. A simulation timeout stops its process group, records the affected backend and keeps any other measurements. The shell validator still uses `FASTCALO_RUN_TIMEOUT_SECONDS`.
 
+### Live source progress warning
+
+FastCalo prints a warning to the harness log when **both** 30 minutes and
+200 distinct tool calls pass without an observed source change. This can
+help spot extended investigation before the first edit or repeated debugging
+after an edit. The warning leaves the agent running and has no effect on
+timeouts, continuations or validation.
+
+The bundled experiment enables this optional setting in
+[`configs/experiments.json`](configs/experiments.json).
+
+```json
+"source_progress_warning": {
+  "directory": "FCS-GPU-Cuda/FastCaloSimAnalyzer",
+  "after_seconds": 1800,
+  "tool_calls": 200
+}
+```
+
+Set both thresholds to positive integers and choose a directory relative
+to the workspace. Omit the object to disable monitoring. The harness counts
+distinct tool IDs from Claude, Codex or OpenCode JSONL output, including
+visible child calls. Each invocation starts fresh. Source changes reset
+both counters. Each invocation can produce at most one warning.
+
+The check samples C/C++, CUDA, header and CMake file names, sizes, inodes
+and modification times every 30 seconds or sooner for shorter thresholds.
+It skips symlinks and build directories. A timestamp-only change can reset
+the counters. An unavailable directory interrupts the observation period.
+
+Look for `Source progress warning` in the harness stderr log or
+`source-progress-warning.json` in the affected invocation's directory.
+The final `metadata.json` records `source_progress_warning` on that
+invocation, and `terminal_summary.txt` identifies the attempt. The warning
+contains the directory, elapsed seconds and call count. Tool arguments and
+file contents stay out of the warning.
+
 ### Continuation attempts
 
 Add these fields to an experiment:
@@ -758,9 +795,12 @@ The standalone shell validator expects the agent to configure `FCS-GPU-Cuda/buil
 Both builds receive `-DRNDGEN_CPU=OFF`. The validator checks the cache
 after configuration and stops the affected backend if that setting is
 missing or changed. The OpenMP implementation must preserve the CUDA
-cuRAND sequence and consumption order across calls and refills. The cache
-check establishes the selected mode. The private observer independently
-checks the device random-number array.
+cuRAND sequence and consumption order across calls and refills. Both FastCalo
+prompts recommend linking `libcurand` and using the original cuRAND host API
+to populate the device array. The simulation kernels must still execute on
+the GPU via OpenMP target offloading. The cache check establishes the
+selected mode. The private observer independently checks the device
+random-number array.
 
 The original numerical reference is preserved in
 [`configs/validation/fastcalo_reference_seed42.json`](configs/validation/fastcalo_reference_seed42.json).

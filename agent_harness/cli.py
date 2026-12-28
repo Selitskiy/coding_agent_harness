@@ -27,6 +27,7 @@ from .reporting import configuration_summary
 from .retrospective import ASSESSMENT_BASIS
 from .run_deadline import RunDeadline
 from .run_diagnostics import comparison_checks
+from .source_progress import warning_text
 from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary, save_prompt_comparison
 from .numerical_summary import final_openmp_summary
 from .runner import (TaskInterrupted, conditional_success_reason, execute, provider_error,
@@ -356,6 +357,10 @@ def _print_diagnostics(result, file):
     if limit := result.get("invocation_timeout_seconds"):
         print(f"  Agent invocation limit: {_format_duration(limit)}", file=file)
     for i, attempt in enumerate(result.get("attempts") or [result]):
+        for retry, invocation in enumerate(attempt.get("provider_attempts") or [attempt]):
+            if warning := invocation.get("source_progress_warning"):
+                label = f"Attempt {i}" + (f" retry {retry}" if retry else "")
+                print(f"  {label}: {warning_text(warning)}", file=file)
         if attempt.get("agent_protocol_error"):
             print(f"  Attempt {i}: agent protocol error (tool call in final text)", file=file)
         if attempt.get("timeout_scope") == "invocation":

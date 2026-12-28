@@ -28,7 +28,7 @@ class OpenCodeBackgroundWaitTimeout(subprocess.TimeoutExpired):
 
 
 def wait_for_opencode(proc: subprocess.Popen, stdout_path: Path, *, timeout: float,
-                      background_timeout: int, session_id: str | None = None) -> int:
+                      background_timeout: int, session_id: str | None = None, on_poll=None) -> int:
     """Watch appended JSONL while preserving the original stdout file.
 
     Repeated wait announcements and unrelated child-session events do not
@@ -75,6 +75,9 @@ def wait_for_opencode(proc: subprocess.Popen, stdout_path: Path, *, timeout: flo
             code = proc.poll()
             if code is not None:
                 return code
+            if on_poll:
+                on_poll()
+                now = time.monotonic()
             remaining = deadline - now
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(proc.args, timeout)
