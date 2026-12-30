@@ -19,7 +19,8 @@ from time import sleep as _retry_sleep
 from .adapters import Plan, build_plan
 from .change_reports import FILES_CHANGED_FILENAME, split_workspace_changes, write_workspace_changes
 from .claude_usage import detect_version as detect_claude_version, usage_settings as claude_usage_settings
-from .completion import agent_reported_error, completion_marker_found, malformed_tool_call
+from .completion import agent_reported_error, completion_marker_found, completion_policy, malformed_tool_call
+from .completion_scores import assess_claim, run_scores
 from .config import (argv_parts, deep_merge, project_paths, resolve_agent, resolve_args,
                      resolve_metric_loc_exclusions, resolve_metric_subdirectories, resolve_path, resolve_state_capture)
 from .metrics import METRIC_KEYS, TOKEN_KEYS, _claude_model_usage, aggregate_metrics, collect_metrics
@@ -30,6 +31,7 @@ from .fastcalo_sources import check_source_integrity, project_root
 from .fastcalo_workers import TimedFastCalo
 from .fidelity import attach_fidelity, fidelity_passed, public_cell_feedback, public_regressions
 from .launch import build_environment, describe_launch, redact_configuration
+from .local_verification import LocalVerification
 from .opencode_wait import (BACKGROUND_WAIT_TIMEOUT_KEY, OpenCodeBackgroundWaitTimeout,
                             background_wait_timeout, wait_for_opencode)
 from .opencode_usage import OUTPUT_REASONING_KEY, detect_version, usage_settings
@@ -431,7 +433,8 @@ def _execute_with_retries(config: dict, exp: dict, base: Path, *, run_dir: Path)
     return result
 
 
-def _extract_result(fmt: str, stdout_path: Path, *, kind: str | None = None, progress=None) -> dict:
+def _extract_result(fmt: str, stdout_path: Path, *, kind: str | None = None, progress=None,
+                    verification_calls=()) -> dict:
     """Best-effort extraction; raw output is always preserved."""
     data = {"format": fmt}
     if fmt == "json":
@@ -447,6 +450,7 @@ def _extract_result(fmt: str, stdout_path: Path, *, kind: str | None = None, pro
             data["warning"] = f"Unable to parse JSON result: {e}"
     elif fmt == "jsonl":
         activity = ToolActivity() if kind == "claude" else None
+        checks = LocalVerification(verification_calls) if verification_calls else None
         types: dict[str, int] = {}
         sid = None
         final_text: list[str] = []
@@ -471,6 +475,8 @@ def _extract_result(fmt: str, stdout_path: Path, *, kind: str | None = None, pro
                 types[typ] = types.get(typ, 0) + 1
                 if activity:
                     activity.observe(event)
+                if checks:
+                    checks.observe(event)
                 if typ == "thread.started" and kind not in {"claude", "opencode"}:
                     thread_id = event.get("thread_id")
                     if kind != "codex" or (sid is None and _valid_session_id(thread_id)):
@@ -505,6 +511,8 @@ def _extract_result(fmt: str, stdout_path: Path, *, kind: str | None = None, pro
                     final_text.append(event["part"].get("text", ""))
         data.update(event_counts=types, session_id=sid, parse_failures=parse_failures,
                     final_text="\n".join(final_text)[-30000:], errors=errors[-3:])
+        if checks:
+            data["local_verification"] = checks.summary(parse_failures)
         if activity:
             data["tool_activity"] = activity.summary()
             if progress is not None:
@@ -659,7 +667,7 @@ def _continuation_feedback(prompt: Path, validation: dict, destination: Path,
     if cycle := previous.get("debug_cycle"):
         sections.append("Repeated errors in previous command output: " + ", ".join(cycle["recurring_errors"])
                         + ". Review the failing operation before repeating the same tests.")
-    if source_errors or validation:
+    if source_errors or (validation and validation.get("status") != "passed"):
         sections.extend(["\n\nHarness validation of the previous attempt failed. Fix the failing checks and retry.",
                          "The completion marker does not override these results."])
     if source_errors:
@@ -764,6 +772,10 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         raise ValueError("max_continue_loops must be a nonnegative integer")
     if marker is not None and (not isinstance(marker, str) or not marker):
         raise ValueError("successful_marker must be a nonempty string")
+    policy = completion_policy(exp)
+    stop_on_claim = policy["mode"] == "stop_on_claim"
+    if policy["mode"] == "single_attempt":
+        loops = 0
     continuation_agent = resolve_agent(config, exp)
     timeout = _run_timeout(config, exp, continuation_agent)
     limit = exp.get("invocation_timeout_seconds", continuation_agent.get("invocation_timeout_seconds",
@@ -809,6 +821,8 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
     private = exp.get("_holdout_manager")
     protected = exp.get("_protected_inputs")
     public_calls = validation.fidelity_calls if validation else []
+    if policy["score_claims"]:
+        exp["_verification_calls"] = public_calls
     private_calls = private.fidelity_calls if private else []
     if "validation" in exp and validation is None and not private_calls:
         raise ValueError("Enable at least one FastCalo fidelity call")
@@ -840,7 +854,7 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                                  skip_cleanup=skip_sandbox_cleanup)
         if setup is not None:
             result["project_setup"] = setup
-        result.update(continue_prompt_file=str(continuation) if continuation else None,
+        result.update(completion_policy=policy, continue_prompt_file=str(continuation) if continuation else None,
                       successful_marker=marker, max_continue_loops=loops, task_status="unverified")
         if validation_plan is not None:
             result["validation"] = validation_plan
@@ -1007,7 +1021,8 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                 elif _valid_session_id(requested_session_id):
                     continuation_session_id = requested_session_id
             try:
-                found = completion_marker_found(result, Path(result.get("run_dir", attempt_dir)) / "stdout.txt", marker)
+                found = completion_marker_found(result, Path(result.get("run_dir", attempt_dir)) / "stdout.txt",
+                                                marker, exact=stop_on_claim or policy["score_claims"])
             except OSError as exc:
                 found = None
                 result.update(status="launch_error", launch_error=redact_configuration(
@@ -1088,9 +1103,16 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                 result["public_progress"] = exp["_progress_tracker"].finish(
                     result, attempts[-1] if attempts else None, time.monotonic() - started)
             _record_task_status(result, validation, interrupted=interrupted)
+            result["completion_policy"] = policy
+            if policy["score_claims"]:
+                result["completion_claim"] = assess_claim(result)
             (attempt_dir / "metadata.json").write_text(
                 json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
             attempts.append(dict(result, successful_marker_found=found))
+            # Always evaluate the claimed submission, including the final private
+            # benchmark below. Never send its diagnostics to another invocation.
+            if stop_on_claim and found:
+                break
             if (interrupted or development.expired or _input_check_failed(result)
                     or (result["status"] != "completed" and not _resumable_failure(result))):
                 break
@@ -1098,6 +1120,8 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                     or result.get("validation", {}).get("process_cleanup", {}).get("status") == "failed"):
                 break
             if result.get("source_integrity", {}).get("status") == "failed":
+                continue
+            if stop_on_claim:
                 continue
             if validation is not None:
                 if result["validation"]["status"] == "passed":
@@ -1121,7 +1145,7 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
     result.update(process_metadata())
     if exp.get("_prompt_comparison"):
         result["prompt_comparison"] = exp["_prompt_comparison"]
-    result.update(run_dir=str(run_dir), attempts=attempts, timeout_seconds=timeout,
+    result.update(run_dir=str(run_dir), attempts=attempts, timeout_seconds=timeout, completion_policy=policy,
                   final_validation_reserve_seconds=reserve, development_timeout_seconds=timeout - reserve,
                   continue_prompt_file=str(continuation) if continuation else None,
                   successful_marker=marker, successful_marker_found=found,
@@ -1231,6 +1255,11 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
     _record_task_status(result, validation, interrupted=interrupted)
     for attempt in attempts:
         attempt.setdefault("task_status", _task_status(attempt, validation))
+        if policy["score_claims"] and "completion_claim" not in attempt:
+            attempt["completion_claim"] = assess_claim(attempt)
+    if policy["score_claims"]:
+        result["completion_claim"] = attempts[-1]["completion_claim"]
+        result["completion_scores"] = run_scores(result)
     attach_result_summaries(result)
     (run_dir / "metadata.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     if interrupted:
@@ -1536,8 +1565,9 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
         metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
         if out_path.exists():
             try:
-                metadata["parsed_output"] = _extract_result(plan.format, out_path, kind=metadata["adapter_kind"],
-                                                            progress=exp.get("_progress_tracker"))
+                metadata["parsed_output"] = _extract_result(
+                    plan.format, out_path, kind=metadata["adapter_kind"],
+                    progress=exp.get("_progress_tracker"), verification_calls=exp.get("_verification_calls"))
             except Exception as e:
                 metadata["parse_error"] = f"{type(e).__name__}: {e}"
         if (status == "completed" and not agent_reported_error(metadata)

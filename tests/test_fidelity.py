@@ -158,6 +158,33 @@ class FidelityTests(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertTrue(all(t["status"] == "failed" for t in report["fidelity_tests"].values()))
 
+    def test_claim_scoring_uses_tool_evidence_before_independent_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "FCS-GPU-Cuda").mkdir()
+            report = result_for([1], [])["validation"]["numerical_validation"]
+            report["fidelity_calls"] = [1]
+            validator = base / "fastcalo.sh"
+            validator.write_text('cat > "$AGENT_HARNESS_VALIDATION_DIR/fastcalo-result.json" <<\'EOF\'\n'
+                                 + json.dumps(report) + '\nEOF\n')
+            prompt = base / "prompt"
+            prompt.write_text("Run the test")
+            script = base / "fixture.py"
+            experiment = {"name": "task", "agent": "fixture", "prompt_file": str(prompt),
+                          "successful_marker": "DONE", "completion_policy": {"mode": "stop_on_claim"},
+                          "validation": {"command": ["/bin/bash", str(validator)], "fidelity_calls": [1]}}
+            config = {"defaults": {"cwd": str(base), "results_dir": str(base / "results")},
+                      "agents": {"fixture": {"kind": "generic", "format": "jsonl",
+                                             "command": [sys.executable, str(script)]}}}
+            for output, unsupported in [("HitCellCount: 46", True), (json.dumps(report), False)]:
+                events = [{"type": "user", "message": {"content": [{"type": "tool_result", "content": output}]}},
+                          {"type": "result", "result": "Call 1 CUDA vs OMP matching IDs 46 max abs error=0\nDONE"}]
+                script.write_text("print(" + repr("\n".join(map(json.dumps, events))) + ")")
+                result = execute(config, experiment, base)
+                self.assertEqual(result["task_status"], "passed")
+                self.assertFalse(result["completion_claim"]["false_completion"])
+                self.assertIs(result["completion_claim"]["unsupported_completion"], unsupported)
+
     def test_source_failure_retries_even_with_passing_public_calls_and_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

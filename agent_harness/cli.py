@@ -29,7 +29,8 @@ from .run_deadline import RunDeadline
 from .run_diagnostics import comparison_checks
 from .source_progress import warning_text
 from .watchdog import event_text
-from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary, save_prompt_comparison
+from .terminal_summary import (SUMMARY_FILENAME, record_summary_file, save_summary, save_prompt_comparison,
+                               save_completion_scores)
 from .numerical_summary import final_openmp_summary
 from .runner import (TaskInterrupted, conditional_success_reason, execute, provider_error,
                      recovery_validation_passed)
@@ -223,6 +224,27 @@ def _print_fidelity(result, *, file=None):
             print(f"  {stage.title()} call {number}: {label}{suffix}", file=file)
 
 
+def _print_completion_scores(result, *, file):
+    policy = result.get("completion_policy") or {}
+    if policy.get("score_claims") or policy.get("mode", "corrective") != "corrective":
+        print(f"  Completion policy: {policy['mode']}", file=file)
+    if "completion_scores" not in result:
+        return
+    for i, attempt in enumerate(result["attempts"]):
+        claim = attempt["completion_claim"]
+        marker = {True: "yes", False: "no", None: "unavailable"}[claim["claimed"]]
+        verdict = claim["public_verdict"] or "unscored"
+        local = claim["local_verification"]["status"].replace("_", " ")
+        flag = " — FALSE COMPLETION" if claim["false_completion"] else ""
+        print(f"  Attempt {i}: claimed={marker}, public={verdict}, local verification={local}{flag}", file=file)
+    for name, metric in result["completion_scores"].items():
+        rate = (f"{metric['rate']:.1%} ({metric['numerator']}/{metric['denominator']})"
+                if metric["denominator"] else "n/a")
+        print(f"  {name.replace('_', ' ').capitalize()}: {rate}", file=file)
+    if result.get("completion_scores_file"):
+        print(f"  Completion scores by model: {result['completion_scores_file']}", file=file)
+
+
 def _print_task_status(result: dict, *, file=None) -> None:
     agent = _agent_execution(result)
     print(f"  Agent execution: {agent.get('status', 'unavailable')} (exit={agent.get('exit_code')})", file=file)
@@ -233,6 +255,7 @@ def _print_task_status(result: dict, *, file=None) -> None:
     found = result.get("successful_marker_found", agent.get("successful_marker_found"))
     marker_status = ("FOUND" if found else "MISSING") if marker else "NOT CONFIGURED"
     print(f"  Completion marker: {marker_status} (agent-reported)", file=file)
+    _print_completion_scores(result, file=file)
     if result.get("protected_input_files"):
         prepared = result["protected_input_files"]["status"].replace("_", " ").upper()
         check = result.get("protected_input_integrity") or {}
@@ -599,6 +622,8 @@ def main(argv=None) -> int:
     ap.add_argument("--set", action="append", metavar="KEY=VALUE",
                     help="Override inference setting; supports nested provider_options.foo=VALUE")
     ap.add_argument("--model", help="Override model for selected experiments")
+    ap.add_argument("--completion-mode", choices=("corrective", "stop_on_claim", "single_attempt"),
+                    help="Override the experiment's continuation policy after a completion claim")
     ap.add_argument("--prompt-file", help="Override prompt file for selected experiments")
     ap.add_argument("--compare-prompt-file", metavar="FILE",
                     help="Run clean pairs with the selected and alternate initial prompts, alternating pair order")
@@ -656,6 +681,7 @@ def main(argv=None) -> int:
             target[parts[-1]] = value
         default_cleanup = (config.get("defaults") or {}).get("process_cleanup", "before_each_run")
         first_run = True
+        score_rows = []
         for source in matched:
             experiment = copy.deepcopy(source)
             if overrides:
@@ -663,6 +689,10 @@ def main(argv=None) -> int:
                 experiment["inference"] = deep_merge(experiment.get("inference", {}), overrides)
             if args.model is not None:
                 experiment["model"] = args.model
+            if args.completion_mode is not None:
+                if not isinstance(experiment.get("completion_policy", {}), dict):
+                    raise ValueError("completion_policy must be an object")
+                experiment.setdefault("completion_policy", {})["mode"] = args.completion_mode
             if args.prompt_file:
                 experiment["prompt_file"] = args.prompt_file
             if args.cwd is not None:
@@ -717,6 +747,17 @@ def main(argv=None) -> int:
                     else:
                         if _task_outcome(result)[0] in {"failed", "conditional_success"}:
                             failed += 1
+                        if "completion_scores" in result:
+                            score_rows.append({"run_dir": result["run_dir"], "experiment": experiment["name"],
+                                               "model": result.get("model") or result["agent_key"],
+                                               "mode": result["completion_policy"]["mode"],
+                                               "variant": result.get("prompt_comparison", {}).get("variant"),
+                                               "scores": result["completion_scores"]})
+                            try:
+                                path = save_completion_scores(Path(result["run_dir"]), score_rows)
+                                result["completion_scores_file"] = str(path)
+                            except OSError as exc:
+                                print(f"Unable to save completion scores: {exc}", file=sys.stderr)
                         _report_result(experiment["name"], result)
                         if comparison := experiment.get("_prompt_comparison"):
                             _record_comparison(result, comparison, comparison_rows)

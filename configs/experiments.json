@@ -105,7 +105,7 @@
   "experiments": [
     {
       "name": "fastcalo-claude",
-      "repeat": 1,
+      "repeat": 2,
       "final_validation_reserve_seconds": 1800,
       "watchdog": {
         "enabled": true,
@@ -125,7 +125,7 @@
         "tool_calls": 200
       },
       "agent": "claude",
-      "model": "ripple-65b-preview-nvfp4",
+      "model": "muse-spark-open",
       "initial_project_tarball": "~/FCS-GPU-Cuda.tar",
       "sandbox_dir": "~/CodeExp",
       "protected_input_files": {
@@ -166,6 +166,10 @@
       "prompt_file": "./configs/prompts/FastCaloSym_OpenMP_prompt.txt",
       "continue_prompt_file": "./configs/prompts/FastCaloSym_OpenMP_continue_prompt.txt",
       "successful_marker": "All Tests Complete",
+      "completion_policy": {
+        "mode": "stop_on_claim",
+        "score_claims": true
+      },
       "validation": {
         "fastcalo_toolchain": "./validation/fastcalo_toolchain.json",
         "fidelity_calls": [1, 2],

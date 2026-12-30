@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from .completion_scores import aggregate_scores
 from .numerical_summary import attach_result_summaries
 from .run_diagnostics import comparison_rates
 
@@ -44,6 +45,14 @@ def save_prompt_comparison(run_dir: Path, rows: list[dict]) -> Path:
     return path
 
 
+def save_completion_scores(run_dir: Path, rows: list[dict]) -> Path:
+    """Save the CLI schedule so far without updating previous run directories."""
+    path = run_dir / "completion-scores.json"
+    report = {"schema_version": 1, "runs": rows, "by_model": aggregate_scores(rows)}
+    _atomic_write(path, json.dumps(report, indent=2) + "\n")
+    return path
+
+
 def record_summary_file(result: dict, path: Path) -> None:
     """Add the report path while preserving every other stored metadata field."""
     result["terminal_summary_file"] = str(path)
@@ -53,5 +62,7 @@ def record_summary_file(result: dict, path: Path) -> None:
     if not isinstance(metadata, dict):
         raise ValueError("Run metadata must be a JSON object")
     metadata["terminal_summary_file"] = str(path)
+    if result.get("completion_scores_file"):
+        metadata["completion_scores_file"] = result["completion_scores_file"]
     attach_result_summaries(metadata)
     _atomic_write(metadata_path, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")

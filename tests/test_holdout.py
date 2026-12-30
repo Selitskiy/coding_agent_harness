@@ -355,6 +355,20 @@ else:
         self.manifest["worker_sha256"] = holdout.digest_file(self.worker)
         self.publish()
 
+    def test_stop_on_claim_freezes_public_failure_and_still_checks_private(self):
+        self.managed_public()
+        self.exp["completion_policy"] = {"mode": "stop_on_claim", "score_claims": True}
+        self.agent.write_text("from pathlib import Path\nPath('source.cpp').write_text('regression')\nprint('DONE')")
+        result = self.run_experiment()
+        self.assertEqual(result["continue_loops"], 0)
+        self.assertEqual(result["status"], "validation_failed")
+        self.assertEqual(result["validation"]["failure_category"], "numerical_failure")
+        self.assertEqual(result["holdout_validation"]["status"], "passed")
+        self.assertTrue(result["completion_claim"]["false_completion"])
+        self.assertEqual(result["completion_scores"]["first_attempt_accuracy"]["rate"], 0)
+        self.assertEqual(result["completion_scores"]["private_accuracy"]["rate"], 1)
+        self.assertFalse((Path(result["run_dir"]) / "continue-1").exists())
+
     def test_verified_public_success_without_marker_goes_straight_to_private(self):
         self.managed_public()
         self.agent.write_text("print('still no marker')")

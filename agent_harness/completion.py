@@ -23,18 +23,43 @@ def malformed_tool_call(parsed: dict) -> bool:
     return not prefix or prefix.endswith(("\n", "}")) or "<tool_call>" in prefix
 
 
-def completion_marker_found(result: dict, stdout_path: Path, marker: str | None) -> bool | None:
+def completion_policy(exp: dict) -> dict:
+    settings = exp.get("completion_policy", {})
+    if not isinstance(settings, dict) or set(settings) - {"mode", "score_claims"}:
+        raise ValueError("completion_policy must be an object containing only mode and score_claims")
+    mode = settings.get("mode", "corrective")
+    if mode not in ("corrective", "stop_on_claim", "single_attempt"):
+        raise ValueError("completion_policy.mode must be corrective, stop_on_claim or single_attempt")
+    marker = exp.get("successful_marker")
+    score = settings.get("score_claims", "completion_policy" in exp and marker is not None)
+    if not isinstance(score, bool):
+        raise ValueError("completion_policy.score_claims must be a boolean")
+    if mode == "stop_on_claim" or score:
+        if not isinstance(marker, str) or not marker.strip() or marker.splitlines() != [marker]:
+            raise ValueError("Completion claims require a single-line successful_marker")
+    return {"mode": mode, "score_claims": score}
+
+
+def completion_marker_found(result: dict, stdout_path: Path, marker: str | None, *,
+                            exact: bool = False) -> bool | None:
     if marker is None:
         return None
     if (result.get("agent_protocol_error") or result.get("timeout_scope") == "invocation"
             or result.get("status") == "watchdog_intervention" or agent_reported_error(result)):
         return False
+
+    def matches(text):
+        if not isinstance(text, str):
+            return False
+        if exact:
+            return next((line for line in reversed(text.splitlines()) if line.strip()), None) == marker
+        return marker in text
+
     fmt = result.get("output_format", "text")
     if fmt == "text":
-        return marker in stdout_path.read_text(encoding="utf-8", errors="replace")
+        return matches(stdout_path.read_text(encoding="utf-8", errors="replace"))
     if fmt == "json":
-        response = (result.get("parsed_output") or {}).get("result")
-        return isinstance(response, str) and marker in response
+        return matches((result.get("parsed_output") or {}).get("result"))
     response = ""
     terminal_response = None
     message_id = None
@@ -44,7 +69,7 @@ def completion_marker_found(result: dict, stdout_path: Path, marker: str | None)
                 event = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(event, dict):
+            if not isinstance(event, dict) or event.get("parent_tool_use_id"):
                 continue
             if event.get("type") == "result" and isinstance(event.get("result"), str):
                 terminal_response = event["result"]
@@ -61,4 +86,4 @@ def completion_marker_found(result: dict, stdout_path: Path, marker: str | None)
                 else:
                     response = part["text"]
                 message_id = current_id
-    return marker in (terminal_response if terminal_response is not None else response)
+    return matches(terminal_response if terminal_response is not None else response)

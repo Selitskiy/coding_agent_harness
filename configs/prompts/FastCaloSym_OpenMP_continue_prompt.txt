@@ -24,8 +24,10 @@ ends. You do not need to wait for its verdict.
 If any required local test fails, remains unverified, or cannot
 be executed, omit the marker and report the remaining issues.
 
-Use the tools actually exposed by your agent. Use resolved absolute
-executable paths when invoking the toolchain.
+Invoke tools only through the agent's tool interface. Never write
+serialized tool calls or XML tool tags in response text, including
+the final report. Use resolved absolute executable paths when
+invoking the toolchain.
 
 Read the progress file and supplied validation failure first.
 Resume at the first unfinished or failing step. Preserve working code,
@@ -43,6 +45,7 @@ Follow this procedure even if the workspace contains an older `FCS-GPU-Cuda/prom
 - Reuse NVIDIA cuRAND in the OpenMP backend. Link `libcurand` and use the original host API (`curandCreateGenerator` with `CURAND_RNG_PSEUDO_DEFAULT`, `curandSetPseudoRandomGeneratorSeed`, and `curandGenerateUniform`) to fill the device-resident random array.
 - Preserve the seed, sequence, offsets and consumption order across calls and refills. Do not reverse-engineer or reimplement XORWOW when cuRAND is available. A CPU generator such as `std::mt19937` changes the input.
 - Build `runTFCSSimulation` and source each build's own setup script in a separate shell. Run from that build directory with `--nEvents 1 --seed 42 --debug 1 --pdgId 11 --energy 65536 --etaMin 0.2 --output=` and set `OMP_TARGET_OFFLOAD=MANDATORY` for OpenMP. Test the same optimization flags you submit.
+- If you use a local observer, copy the exact mangled `simulate_hits` names from each built library using `nm -D --defined-only` or `readelf --dyn-syms --wide`. Never construct mangled names by hand. If the observer misses a call, first compare its exported symbols with the library's.
 - Check the actual cell counts, IDs and energies returned by each selected call. The public references contain 46 cells for call 1 and 79 cells for call 2. Histogram entries or a zero exit code alone cannot verify these results.
 
 **Mandatory Simulation Interface and Compatibility Requirements**

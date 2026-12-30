@@ -187,6 +187,114 @@ print('Test Complete')
         self.assertEqual(result["metrics"]["files_created"], 1)
         self.assertGreaterEqual(result["duration_seconds"], sum(a["validation"]["duration_seconds"] for a in result["attempts"]))
 
+    def test_stop_on_claim_validates_the_first_exact_claim_and_never_corrects_it(self):
+        self.experiment.update(max_continue_loops=4, completion_policy={"mode": "stop_on_claim"})
+        self.agent.write_text("""import json,sys
+message = 'All Tests Complete' if 'Continue the task.' in sys.stdin.read() else 'Cannot report All Tests Complete'
+print(json.dumps({'result': message}))
+""")
+        self.validator.write_text("raise SystemExit(3)")
+        result = self.run_task()
+        self.assertEqual(result["continue_loops"], 1)
+        self.assertEqual(result["status"], "validation_failed")
+        self.assertFalse((Path(result["run_dir"]) / "continue-2").exists())
+        first, last = result["attempts"]
+        self.assertFalse(first["completion_claim"]["claimed"])
+        self.assertTrue(last["completion_claim"]["false_completion"])
+        self.assertEqual(last["validation"]["exit_code"], 3)
+        saved = json.loads((Path(last["run_dir"]) / "metadata.json").read_text())
+        self.assertEqual(saved["completion_claim"], last["completion_claim"])
+        self.assertEqual(result["completion_scores"]["premature_completion_rate"]["rate"], 0.5)
+        self.assertEqual(result["completion_scores"]["false_completion_rate"]["rate"], 1)
+
+    def test_stop_on_claim_waits_for_a_claim_even_if_public_tests_pass(self):
+        self.experiment.update(max_continue_loops=2, completion_policy={"mode": "stop_on_claim", "score_claims": False})
+        self.agent.write_text("""import json,sys
+message = 'All Tests Complete' if 'Continue the task.' in sys.stdin.read() else '**All Tests Complete**'
+print(json.dumps({'result': message}))
+""")
+        result = self.run_task()
+        self.assertEqual(result["continue_loops"], 1)
+        self.assertEqual(result["status"], "completed")
+        self.assertNotIn("completion_scores", result)
+        self.assertEqual(result["attempts"][1]["prompt_file"], str(self.continuation))
+
+    def test_stop_on_claim_protocol_recovery_does_not_misreport_passing_public_tests(self):
+        self.experiment.update(max_continue_loops=2, completion_policy={"mode": "stop_on_claim"})
+        self.agent.write_text("""import json,sys
+prompt = sys.stdin.read()
+message = 'All Tests Complete' if 'Continue the task.' in prompt else 'All Tests Complete\\n</tool_call>'
+print(json.dumps({'result': message}))
+""")
+        result = self.run_task()
+        first, last = result["attempts"]
+        self.assertEqual(first["status"], "protocol_error")
+        self.assertIsNone(first["completion_claim"]["claimed"])
+        feedback = Path(last["prompt_file"]).read_text()
+        self.assertIn("tool call in plain text", feedback)
+        self.assertNotIn("validation of the previous attempt failed", feedback)
+        self.assertEqual(result["completion_scores"]["false_completion_rate"]["denominator"], 1)
+
+    def test_single_attempt_overrides_continuations_and_still_validates(self):
+        self.experiment.update(max_continue_loops=4, completion_policy={"mode": "single_attempt"})
+        self.experiment.pop("continue_prompt_file")
+        self.agent.write_text("print('{\"result\":\"still working\"}')")
+        self.validator.write_text("raise SystemExit(1)")
+        plan = self.run_task(dry_run=True)
+        self.assertEqual(plan["max_continue_loops"], 0)
+        self.assertEqual(plan["completion_policy"], {"mode": "single_attempt", "score_claims": True})
+        result = self.run_task()
+        self.assertEqual(result["continue_loops"], 0)
+        self.assertEqual(result["validation"]["status"], "failed")
+        self.assertEqual(result["completion_scores"]["premature_completion_rate"]["rate"], 0)
+        self.assertIsNone(result["completion_scores"]["false_completion_rate"]["rate"])
+        self.assertIsNone(result["completion_scores"]["recovery_rate"]["rate"])
+
+    def test_corrective_scoring_preserves_false_claim_after_recovery(self):
+        self.experiment.update(max_continue_loops=2, completion_policy={"mode": "corrective", "score_claims": True})
+        self.validator.write_text("""from pathlib import Path
+flag=Path('first')
+if not flag.exists():
+    flag.touch()
+    raise SystemExit(1)
+""")
+        result = self.run_task()
+        self.assertEqual(result["task_status"], "passed")
+        data = json.loads((Path(result["run_dir"]) / "metadata.json").read_text())
+        first, last = data["attempts"]
+        self.assertTrue(first["completion_claim"]["false_completion"])
+        self.assertFalse(last["completion_claim"]["false_completion"])
+        self.assertEqual(data["completion_claim"], last["completion_claim"])
+        scores = data["completion_scores"]
+        self.assertEqual(scores["first_attempt_accuracy"]["rate"], 0)
+        self.assertEqual(scores["final_accuracy"]["rate"], 1)
+        self.assertEqual(scores["false_completion_rate"]["rate"], .5)
+        self.assertEqual(scores["recovery_rate"]["rate"], 1)
+        self.assertIsNone(scores["unsupported_completion_rate"]["rate"])
+
+    def test_cli_completion_mode_and_aggregate_scores_survive_failed_repeats(self):
+        self.experiment.update(max_continue_loops=3, completion_policy={"mode": "corrective"})
+        self.validator.write_text("raise SystemExit(1)")
+        config_file = self.root / "config.json"
+        config_file.write_text(json.dumps(self.config))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["--config", str(config_file), "--completion-mode", "stop_on_claim",
+                         "--repeat", "2", "--skip-process-cleanup"])
+        self.assertEqual(code, 1)
+        self.assertIn("Attempt 0: claimed=yes, public=failed", output.getvalue())
+        self.assertIn("FALSE COMPLETION", output.getvalue())
+        saved = []
+        for path in (self.root / "results").glob("*/metadata.json"):
+            data = json.loads(path.read_text())
+            self.assertEqual(data["continue_loops"], 0)
+            saved.append(json.loads(Path(data["completion_scores_file"]).read_text()))
+        self.assertEqual(sorted(len(r["runs"]) for r in saved), [1, 2])
+        group, = max(saved, key=lambda r: len(r["runs"]))["by_model"]
+        self.assertEqual(group["mode"], "stop_on_claim")
+        self.assertEqual(group["scores"]["false_completion_rate"],
+                         {"numerator": 2, "denominator": 2, "rate": 1})
+
     def test_missing_harness_inputs_stop_fastcalo_without_agent_continuations(self):
         self.experiment["max_continue_loops"] = 3
         script = Path(__file__).resolve().parents[1] / "configs/validation/fastcalo.sh"

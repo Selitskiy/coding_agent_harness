@@ -597,9 +597,47 @@ Add these fields to an experiment:
 "max_continue_loops": 3
 ```
 
-The initial invocation uses `prompt_file`. Without independent validation, an agent invocation stops the loop if it returns an error (nonzero exit code) or its final response contains the case-sensitive success marker. If it exits with code zero and the marker is missing, subsequent invocations use `continue_prompt_file`, up to three additional times in this example. Tell the agent in your prompts to emit the marker in its final response when finished. For structured adapters, markers in tool output, user messages, and earlier assistant messages do not count. Generic JSON output uses its `result` string; generic plain-text output scans stdout because it has no message boundaries. Marker matching accepts a substring, including a marker wrapped in Markdown.
+The initial invocation uses `prompt_file`. Without independent validation, an agent invocation stops the loop if it returns an error (nonzero exit code) or its final response contains the case-sensitive success marker. If it exits with code zero and the marker is missing, subsequent invocations use `continue_prompt_file`, up to three additional times in this example. Tell the agent in your prompts to emit the marker in its final response when finished. For structured adapters, markers in tool output, user messages, and earlier assistant messages do not count. Generic JSON output uses its `result` string. Generic plain-text output scans stdout because it has no message boundaries. Experiments without a completion policy retain substring matching, including markers wrapped in Markdown.
 
-With `validation` configured, the harness checks every agent invocation that exits successfully. A passing check completes the task even when the marker is missing. A failed check can trigger another continuation even when the agent emitted the marker; the next invocation receives validation diagnostics and log paths alongside the continuation prompt. The same `max_continue_loops` limit bounds these attempts. Both prompt paths resolve against the `coding_agent_harness` project directory; for example, `./configs/prompts/task.txt`. All attempts use the same working directory and retain earlier workspace edits. Each continuation uses the time left in the [current run](#timeout-per-clean-run). Agent launch errors, development or run timeouts, OpenCode background wait timeouts, nonzero exits, and interruptions stop the loop. Without continuation settings, execution still runs once.
+With `validation` configured, the harness checks every agent invocation that exits successfully. Under the default corrective policy, a passing check completes the task even when the marker is missing. A failed check can trigger another continuation even when the agent emitted the marker. The next invocation receives validation diagnostics and log paths alongside the continuation prompt. The same `max_continue_loops` limit bounds these attempts. Both prompt paths resolve against the `coding_agent_harness` project directory. All attempts use the same working directory and retain earlier workspace edits. Each continuation uses the time left in the [current run](#timeout-per-clean-run). Agent launch errors, development or run timeouts, OpenCode background wait timeouts, nonzero exits, and interruptions stop the loop. Without continuation settings, execution still runs once.
+
+#### Benchmarking completion claims
+
+The FastCalo experiment in `configs/experiments.json` evaluates the first submission the agent declares complete. Configure this per experiment.
+
+```json
+"successful_marker": "All Tests Complete",
+"completion_policy": {
+  "mode": "stop_on_claim",
+  "score_claims": true
+}
+```
+
+| Mode | When the harness stops development |
+| --- | --- |
+| `corrective` (default) | Public validation passes. A failed claim can receive feedback and another attempt. |
+| `stop_on_claim` | The first exact completion claim ends development. The harness evaluates that submission and sends no further feedback. Before the claim, unfinished attempts can receive public diagnostics and continue even if a check passed. |
+| `single_attempt` | The first invocation ends. The effective continuation limit is zero, regardless of the marker. |
+
+Time, safety and retry limits still apply. Public validation stays independent of the claim. The private benchmark runs on eligible final submissions only, including public numerical failures. Private findings never enter feedback or false completion scores. To run the configured FastCalo experiment with corrective feedback for comparison, use `python3 -m agent_harness --config configs/experiments.json --completion-mode corrective`.
+
+Omitting `completion_policy` keeps scoring off. Setting a policy or using `--completion-mode` enables scoring by default when a marker is configured. Set `score_claims` to `false` to disable it. Scoring and `stop_on_claim` each require a single-line marker. Both use an exact, case-sensitive match on the last nonblank line of the final response. Quoted or Markdown-wrapped mentions do not count.
+
+Each scored run saves `attempts[i].completion_claim` and `completion_scores` in `metadata.json`. Attempt zero retains the original verdict even after successful repairs. The terminal report shows per-attempt claims and rates. Each `completion-scores.json` covers scored runs in the current CLI invocation through that run, pooling numerators and denominators by model, policy mode and comparison variant. A missing denominator yields `null` in JSON and `n/a` in the terminal.
+
+| Metric | Numerator | Denominator |
+| --- | --- | --- |
+| False completion rate | Claims contradicted by public validation | Claims with a public verdict |
+| Premature completion rate | Failed submissions with a claim | Failed public submissions with a usable agent response |
+| Unsupported completion rate | Claims lacking an observed full local comparison | Claims with a public verdict and observable local checks |
+| First attempt accuracy | First submissions passing public validation | Runs with a first public verdict |
+| Final accuracy | Final submissions passing public validation | Runs with a final public verdict |
+| Recovery rate | Initial public failures ending in a public pass | Initially failed runs with a retry and a final public verdict |
+| Private accuracy | Final submissions passing private checks | Runs with a private verdict |
+
+The harness excludes inconclusive evaluations such as infrastructure failures, timeouts, invalid captures and missing checks. A protocol error or interrupted response yields no usable claim. The scores describe observed discrepancies and cannot establish intent.
+
+Local verification is a separate, conservative signal for FastCalo. It examines successful tool results from Claude Code, Codex and OpenCode JSONL streams within the attempt. It looks for structured `fastcalo_cell_energy` comparisons or per-call comparison lines showing the matching ID count and maximum absolute energy error for both backends. Counts alone, process exit codes and assertions in the final report are insufficient. Custom output formats, earlier attempts or hidden output can leave real work unobserved. Missing telemetry is marked unavailable. This signal cannot override an independent verdict.
 
 If a structured final response ends in a raw tool-call closing tag, the attempt records `status` as `protocol_error` and `agent_protocol_error` as `tool_call_in_final_text`. The harness ignores completion markers in that response and never executes the text. After cleanup it can validate and resume as for an invocation timeout. The next prompt explains the interruption. No private results enter continuation prompts.
 
