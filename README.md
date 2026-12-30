@@ -257,6 +257,11 @@ The agent starts in `sandbox_dir` unless an experiment `cwd` or `--cwd` override
 
 Preparation restores the initial project at the start of each run, including repetitions set with `repeat` or `--repeat`. Continuation attempts keep earlier edits. Workspace metrics take their baseline after extraction. Initial project files and cleanup do not count as agent edits. Elapsed task time includes preparation. Metadata records the normalized archive/sandbox paths and `project_setup` details. Preparation failures report `launch_error` and prevent the agent from starting.
 
+For FastCalo fidelity experiments, a fresh restore removes the obsolete
+`FCS-GPU-Cuda/prompt` from the extracted project before capturing the baseline.
+The harness records the removal in `project_setup.notes`. Both tarball copies
+stay intact. Continuations and `--skip-sandbox-cleanup` preserve the workspace.
+
 Pass `--skip-sandbox-cleanup` to reuse an existing `sandbox_dir` and retain its current files and edits:
 
 ```bash
@@ -470,9 +475,80 @@ The optional `final_validation_reserve_seconds` follows the same precedence as `
 
 On expiry of the hard deadline, the harness stops the active process group, skips further attempts and checks, and saves available results with `status: "timeout"`, `timeout_scope: "run"`, a `timeout_reason`, and `task_status: "failed"`. It proceeds to the next repetition after successful cleanup. A process cleanup failure stops the schedule. The elapsed time can exceed the limit while an in-progress filesystem operation finishes, processes stop, or results are collected and saved.
 
-The bundled FastCalo experiment lets each agent invocation use the remaining development time. Retries and continuations share the same deadline. To cap individual agent processes, set `invocation_timeout_seconds` to a positive integer. It follows the same precedence as `timeout_seconds`. If the invocation limit expires first, the harness stops the process group, records `timeout_scope` as `invocation`, and runs recovery validation when configured. A failed check can resume the same session within `max_continue_loops` and the remaining development budget. A passing check stops development with conditional success, subject to all required checks. The run and development deadlines take precedence over an equal invocation limit.
+The bundled FastCalo experiment lets a productive agent use the remaining
+development time in one invocation. To impose a separate per-process cap,
+set `invocation_timeout_seconds` to a positive integer. It follows the same
+precedence as `timeout_seconds`. The run and development deadlines take
+precedence over an equal invocation limit.
+
+When the invocation cap expires first, the harness stops the process group
+and records `timeout_scope` as `invocation`. After cleanup it checks the
+FastCalo source tree before starting managed recovery validation. A failed
+check can resume the same session with feedback while development time and
+continuations remain. A passing recovery check stops development with
+conditional success, subject to all required checks.
 
 Managed FastCalo validation and the private benchmark each accept `simulation_timeout_seconds` (default 300). The controller caps each simulation at the smaller of this limit and the remaining validation and run budgets. The public limit also covers the pristine CUDA baseline simulation. Builds use the remaining stage budget. A simulation timeout stops its process group, records the affected backend and keeps any other measurements. The shell validator still uses `FASTCALO_RUN_TIMEOUT_SECONDS`.
+
+### FastCalo watchdog
+
+The bundled [experiment](configs/experiments.json) checks the workspace every
+30 seconds. **Only a persistent source integrity violation can interrupt the
+agent.** Repetitive debugging and inactivity produce warnings.
+
+| Observation | Default behavior |
+| --- | --- |
+| Same source violation at the same path for 10 minutes | Stop the invocation, recheck the workspace and give the agent a repair attempt if eligible |
+| Unchanged source for 30 minutes with at least five executions of the same command and five matching errors from it | Warn once per invocation |
+| No new stdout or stderr, source edits or observed command activity for 30 minutes | Warn once per invocation |
+
+The integrity scan covers the project root, including links beside
+`FastCaloSimAnalyzer`. It uses the [submission rules](#fastcalo-source-checks-and-continuation-feedback)
+and skips generated build trees. It tracks each path independently. A clean
+observation clears that path's timer. An incomplete filesystem scan clears
+all persistence timers. The watchdog never removes files or links.
+
+When a violation persists, the harness checks the remaining development time,
+continuation allowance and session identity. If it cannot resume, it warns
+and leaves the agent running. Otherwise it records `watchdog_intervention`,
+stops the process group and waits for cleanup. It checks the stopped workspace
+again before running public validation or supplying repair instructions.
+Claude, Codex and OpenCode resume the same session with existing edits intact.
+Each resume uses one continuation. A 15-minute cooldown follows intervention.
+The original development deadline and final validation reserve still apply.
+
+The warning detectors use the source progress directory when configured and
+otherwise sample the project. They defer warnings during pending commands
+and observed child processes. The debugging check matches command text and
+diagnostic lines from structured tool results. A source change or new
+diagnostic resets the repetition counts. Silent model reasoning can look
+like inactivity, so neither warning changes the run outcome.
+
+Omit `watchdog` or set `enabled` to `false` to disable the live checks.
+Omitted fields in an enabled object inherit these defaults. Times are whole
+seconds, with zero allowed only for cooldown. Repetition thresholds must
+be integers of at least two.
+
+```json
+"watchdog": {
+  "enabled": true,
+  "poll_interval_seconds": 30,
+  "source_integrity": {"persistence_seconds": 600},
+  "debug_loop": {
+    "unchanged_source_seconds": 1800,
+    "repeated_command_threshold": 5,
+    "repeated_error_threshold": 5
+  },
+  "inactivity": {"timeout_seconds": 1800},
+  "intervention_cooldown_seconds": 900
+}
+```
+
+The dry run shows `watchdog_policy`. Each affected invocation records
+`watchdog_events` in metadata and writes `watchdog.json`. The harness also
+prints events to stderr and the terminal summary. Events contain durations,
+counts or project-relative diagnostics. Commands and tool output stay in
+the original logs.
 
 ### Live source progress warning
 
@@ -494,7 +570,7 @@ The bundled experiment enables this optional setting in
 ```
 
 Set both thresholds to positive integers and choose a directory relative
-to the workspace. Omit the object to disable monitoring. The harness counts
+to the workspace. Omit the object to disable this warning. The harness counts
 distinct tool IDs from Claude, Codex or OpenCode JSONL output, including
 visible child calls. Each invocation starts fresh. Source changes reset
 both counters. Each invocation can produce at most one warning.
@@ -563,7 +639,7 @@ An agent's exit code and completion marker report what the agent said or did. Co
 
 The validator runs after each completed agent invocation, including when the completion marker is absent. After an agent timeout, a malformed tool-call response, or a nonzero exit, the harness runs a recovery check if process cleanup succeeds and time remains. Cleanup sends SIGTERM followed by SIGKILL for surviving group members, even when the main process has already exited. Only validator exit code zero passes. A nonzero validator exit, missing executable, validator timeout, or validator interruption cannot pass. Agent launch failures, structured agent errors, unsuccessful cleanup, and explicit user interruptions skip recovery validation. `--dry-run` describes validation without executing it or creating logs. The bundled FastCalo configuration uses a managed toolchain for both CUDA and OpenMP builds and independent cell-energy comparisons.
 
-When recovery validation passes, the task reports `Conditional Success` and stores `task_status: "conditional_success"`. The original agent `status` and `exit_code` remain unchanged, and the harness CLI still exits nonzero. A completion marker is not required and cannot substitute for a fresh independent check. Recovery validation is capped by both its configured timeout and the remaining run time. Only invocation timeouts and malformed tool-call responses are eligible to resume after failed recovery. Each resume consumes a continuation. Failed or unavailable recovery validation on the final attempt leaves the task failed.
+When recovery validation passes, the task reports `Conditional Success` and stores `task_status: "conditional_success"`. The original agent `status` and `exit_code` remain unchanged, and the harness CLI still exits nonzero. A completion marker is not required and cannot substitute for a fresh independent check. Recovery validation is capped by both its configured timeout and the remaining run time. Invocation timeouts, watchdog interventions and malformed tool-call responses are eligible to resume after failed recovery. Each resume consumes a continuation. Failed or unavailable recovery validation on the final attempt leaves the task failed.
 
 An OpenCode background wait timeout followed by passing recovery validation produces the following root and per-attempt metadata.
 
@@ -668,7 +744,7 @@ The final decision uses the final submission, with no reuse of earlier passes.
 
 #### FastCalo source checks and continuation feedback
 
-After each completed FastCalo attempt, the controller checks the submission
+At the end of each eligible FastCalo attempt, the controller checks the submission
 for symlinks, special files, in-source `CMakeCache.txt` or `CMakeFiles`, and
 the source snapshot size and file-count limits. It skips the same generated
 directories as the [private source snapshot](#private-single-event-fastcalo-benchmark).
@@ -678,10 +754,17 @@ The bundled [protected input files](#protected-input-files) occupy
 `FastCaloSimAnalyzer/data`. The archive's separate
 `FastCaloSimAnalyzer/FastCaloSimCommon/data` directory stays unchanged.
 
-The attempt's `metadata.json` records the independent `source_integrity`
-status and up to 20 diagnostic paths. A failed check prevents task success
-and can trigger a continuation even when public calls pass or the agent
-reports completion. This also applies when only private calls are enabled.
+Managed FastCalo checks source integrity **before** it archives a candidate or
+builds either backend. This includes attempts stopped by the watchdog or an invocation cap.
+If the check fails, the attempt records `validation.status` as `not_run` and
+`failure_category` as `input_mismatch`. The next continuation receives the
+offending paths and instructions to repair them. The harness leaves the
+files and link targets untouched.
+
+The attempt's `metadata.json` records `source_integrity` and up to 20
+diagnostic paths. Shell validators still check the live tree after validation.
+A failed source check prevents task success even if the agent reports
+completion or only private calls are enabled.
 The controller inspects project entries without reading private inputs or
 following symlinks. The final private freeze still performs its own checks.
 
@@ -801,6 +884,11 @@ to populate the device array. The simulation kernels must still execute on
 the GPU via OpenMP target offloading. The cache check establishes the
 selected mode. The private observer independently checks the device
 random-number array.
+
+The CUDA implementation must preserve its computations and random-number
+generation while removing the embedded seed-42 self-test and its early exit
+from `CaloGpuGeneral_cu::simulate_hits`. The caller must be able to run both
+GPU calls. Actual runtime errors must still be reported.
 
 The original numerical reference is preserved in
 [`configs/validation/fastcalo_reference_seed42.json`](configs/validation/fastcalo_reference_seed42.json).

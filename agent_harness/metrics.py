@@ -68,7 +68,8 @@ def _kind(value) -> str:
 
 def _finished(status: str, terminal: bool) -> bool:
     # A prior turn may have completed before a later continuation was killed.
-    return status not in {"timeout", "interrupted", "launch_error"} and (terminal or status == "completed")
+    return (status not in {"timeout", "interrupted", "launch_error", "watchdog_intervention"}
+            and (terminal or status == "completed"))
 
 
 def _claude_usage(raw: dict) -> dict:

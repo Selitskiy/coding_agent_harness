@@ -371,6 +371,84 @@ else:
         self.assertEqual(len(progress["measurements"]), 4)
         self.assertIn("First passing public validation", render_result("test", result))
 
+    def test_invocation_timeout_repairs_links_before_managed_source_freeze(self):
+        self.check_link_repair(watchdog=False)
+
+    def test_watchdog_repairs_links_before_managed_source_freeze(self):
+        self.check_link_repair(watchdog=True)
+
+    def check_link_repair(self, *, watchdog):
+        self.managed_public()
+        self.config["agents"]["fixture"]["kind"] = "claude"
+        self.exp.update(final_validation_reserve_seconds=2)
+        if watchdog:
+            self.exp["watchdog"] = {"poll_interval_seconds": 1, "source_integrity": {"persistence_seconds": 1}}
+        else:
+            self.exp["invocation_timeout_seconds"] = 1
+        self.agent.write_text("""import json, sys, time
+from pathlib import Path
+prompt = sys.stdin.read()
+links = [Path("DSID_DB.txt"), Path("InputSamplesList.txt")]
+if "--session-id" in sys.argv:
+    session = sys.argv[sys.argv.index("--session-id") + 1]
+    print(json.dumps(dict(type="system", session_id=session)), flush=True)
+    for link in links:
+        link.symlink_to("source.cpp")
+    Path("build_omp").mkdir()
+    Path("build_omp/allowed").symlink_to("../source.cpp")
+    time.sleep(60)
+else:
+    session = sys.argv[sys.argv.index("--resume") + 1]
+    assert "Source integrity failed" in prompt
+    assert "public build and simulation were skipped" in prompt
+    assert "build_omp/allowed" not in prompt and "99173" not in prompt
+    for link in links:
+        assert link.name in prompt and link.is_symlink()
+        link.unlink()
+    print(json.dumps(dict(type="result", session_id=session, result="DONE")))
+""")
+        result = self.run_experiment()
+        first, last = result["attempts"]
+        feedback = Path(result["run_dir"], "continue-1/continuation_prompt.txt").read_text()
+        if watchdog:
+            self.assertNotIn("timeout_scope", first)
+            self.assertEqual(first["status"], "watchdog_intervention")
+            self.assertIn("persisted for", feedback)
+            self.assertNotIn("time limit", feedback)
+            self.assertIn("Watchdog intervention", render_result("fixture", result))
+            self.assertEqual(json.loads(Path(result["run_dir"], "watchdog.json").read_text()),
+                             first["watchdog_events"])
+        else:
+            self.assertEqual(first["timeout_scope"], "invocation")
+            self.assertIn("time limit", feedback)
+        self.assertEqual(first["process_cleanup"]["status"], "completed")
+        self.assertEqual(first["source_integrity"]["status"], "failed")
+        self.assertEqual(first["validation"]["status"], "not_run")
+        self.assertEqual(first["validation"]["failure_category"], "input_mismatch")
+        self.assertFalse((Path(result["run_dir"]) / "candidate").exists())
+        self.assertEqual(first["parsed_output"]["session_id"], last["parsed_output"]["session_id"])
+        self.assertEqual(last["source_integrity"]["status"], "passed")
+        self.assertEqual([c["attempt"] for c in result["candidates"]], [1])
+        self.assertEqual(result["validation"]["status"], "passed")
+        self.assertEqual(result["holdout_validation"]["status"], "passed")
+        self.assertEqual(result["task_status"], "passed")
+        summary = render_result("fixture", result)
+        self.assertIn("Attempt 0: source integrity failed", summary)
+        self.assertIn("symlink at 'DSID_DB.txt'", summary)
+        self.assertIn("Source integrity: PASSED", summary)
+
+    def test_invalid_final_source_skips_managed_build_even_with_marker(self):
+        self.managed_public()
+        self.exp["max_continue_loops"] = 0
+        self.agent.write_text("from pathlib import Path\nPath('CMakeCache.txt').touch()\nprint('DONE')")
+        result = self.run_experiment()
+        self.assertTrue(result["successful_marker_found"])
+        self.assertEqual(result["task_status"], "failed")
+        self.assertEqual(result["validation"]["status"], "not_run")
+        self.assertIn("source integrity", result["validation"]["reason"].lower())
+        self.assertEqual(result["fidelity_tests"]["public_call_1"]["status"], "not_run")
+        self.assertEqual(result["candidates"], [])
+
     def test_managed_fresh_builds_regression_and_final_private_binding(self):
         self.managed_public()
         self.agent.write_text("""from pathlib import Path

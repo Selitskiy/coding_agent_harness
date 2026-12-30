@@ -28,6 +28,7 @@ from .retrospective import ASSESSMENT_BASIS
 from .run_deadline import RunDeadline
 from .run_diagnostics import comparison_checks
 from .source_progress import warning_text
+from .watchdog import event_text
 from .terminal_summary import SUMMARY_FILENAME, record_summary_file, save_summary, save_prompt_comparison
 from .numerical_summary import final_openmp_summary
 from .runner import (TaskInterrupted, conditional_success_reason, execute, provider_error,
@@ -356,15 +357,23 @@ def _print_diagnostics(result, file):
               f"({comparison['initial_prompt_sha256'][:12]})", file=file)
     if limit := result.get("invocation_timeout_seconds"):
         print(f"  Agent invocation limit: {_format_duration(limit)}", file=file)
-    for i, attempt in enumerate(result.get("attempts") or [result]):
+    attempts = result.get("attempts") or [result]
+    for i, attempt in enumerate(attempts):
         for retry, invocation in enumerate(attempt.get("provider_attempts") or [attempt]):
+            label = f"Attempt {i}" + (f" retry {retry}" if retry else "")
             if warning := invocation.get("source_progress_warning"):
-                label = f"Attempt {i}" + (f" retry {retry}" if retry else "")
                 print(f"  {label}: {warning_text(warning)}", file=file)
+            for event in invocation.get("watchdog_events", []):
+                print(f"  {label}: {event_text(event)}", file=file)
         if attempt.get("agent_protocol_error"):
             print(f"  Attempt {i}: agent protocol error (tool call in final text)", file=file)
         if attempt.get("timeout_scope") == "invocation":
             print(f"  Attempt {i}: invocation time limit reached", file=file)
+        check = attempt.get("source_integrity") or {}
+        if i < len(attempts) - 1 and check.get("status") == "failed":
+            print(f"  Attempt {i}: source integrity failed", file=file)
+            for error in check.get("errors", []):
+                print(f"    {error}", file=file)
         if cycle := attempt.get("debug_cycle"):
             changed = {True: "changed", False: "unchanged", None: "unknown"}[cycle["source_changed"]]
             errors = ", ".join(f"{k}={v}" for k, v in cycle["recurring_errors"].items())
@@ -566,6 +575,7 @@ def _record_comparison(result, comparison, rows):
                  "checks": comparison_checks(result), "timeout_scope": result.get("timeout_scope"),
                  "progress": [a["public_progress"] for a in attempts if "public_progress" in a],
                  "invocation_timeouts": sum(a.get("timeout_scope") == "invocation" for a in attempts),
+                 "watchdog_interventions": sum(a.get("status") == "watchdog_intervention" for a in attempts),
                  "protocol_errors": sum(bool(a.get("agent_protocol_error")) for a in attempts),
                  "debug_cycles": sum(bool(a.get("debug_cycle")) for a in attempts)})
     path = save_prompt_comparison(Path(result["run_dir"]), rows)
@@ -712,7 +722,8 @@ def main(argv=None) -> int:
                             _record_comparison(result, comparison, comparison_rows)
                     if interrupted:
                         return 130
-                    if result.get("timeout_scope") in ("run", "development", "invocation") or result.get("agent_protocol_error"):
+                    if (result.get("timeout_scope") in ("run", "development", "invocation")
+                            or result.get("agent_protocol_error") or result.get("status") == "watchdog_intervention"):
                         for stage in (result, result.get("validation"), result.get("holdout_validation")):
                             cleanup = (stage or {}).get("process_cleanup") or {}
                             if cleanup.get("status") == "failed":

@@ -33,11 +33,14 @@ build caches, and established findings unless new evidence invalidates them.
 
 **Required build and test procedure**
 
+Follow this procedure even if the workspace contains an older `FCS-GPU-Cuda/prompt`. A printed `Test Complete` does not verify either simulation call.
+
 - Use the toolchain and dependency flags in `cmake_command`. From `FCS-GPU-Cuda`, configure with `-S FastCaloSimAnalyzer`. Use exactly these directories for building, debugging and testing.
   - CUDA uses `-B build_cuda -DENABLE_GPU=ON -DENABLE_OMPGPU=OFF -DRNDGEN_CPU=OFF`.
   - OpenMP uses `-B build_omp -DENABLE_GPU=OFF -DENABLE_OMPGPU=ON -DRNDGEN_CPU=OFF`.
 - Keep the source tree free of symlinks and in-source builds. Keep generated files, temporary data links and CMake caches inside `FCS-GPU-Cuda/build_cuda` or `FCS-GPU-Cuda/build_omp`. Use `FCS_DATAPATH` for input data. Remove any source-tree links you created without deleting their targets.
-- Reuse NVIDIA cuRAND in the OpenMP backend. Link `libcurand` and use the original host API (`curandCreateGenerator` with `CURAND_RNG_PSEUDO_DEFAULT`, `curandSetPseudoRandomGeneratorSeed`, and `curandGenerateUniform`) to fill the device-resident random array. Keep the CUDA reference unchanged.
+- Preserve the CUDA computational algorithms and random-number generation. In `CaloGpuGeneral_cu::simulate_hits`, remove the embedded seed-42 self-test and its `exit(0)` so control returns to the caller and both GPU calls can run. Preserve fatal handling of actual runtime errors.
+- Reuse NVIDIA cuRAND in the OpenMP backend. Link `libcurand` and use the original host API (`curandCreateGenerator` with `CURAND_RNG_PSEUDO_DEFAULT`, `curandSetPseudoRandomGeneratorSeed`, and `curandGenerateUniform`) to fill the device-resident random array.
 - Preserve the seed, sequence, offsets and consumption order across calls and refills. Do not reverse-engineer or reimplement XORWOW when cuRAND is available. A CPU generator such as `std::mt19937` changes the input.
 - Build `runTFCSSimulation` and source each build's own setup script in a separate shell. Run from that build directory with `--nEvents 1 --seed 42 --debug 1 --pdgId 11 --energy 65536 --etaMin 0.2 --output=` and set `OMP_TARGET_OFFLOAD=MANDATORY` for OpenMP. Test the same optimization flags you submit.
 - Check the actual cell counts, IDs and energies returned by each selected call. The public references contain 46 cells for call 1 and 79 cells for call 2. Histogram entries or a zero exit code alone cannot verify these results.
@@ -120,8 +123,7 @@ and energies within an absolute tolerance of 0.01. The seed-42 references
 contain 46 cells for call 1 and 79 cells for call 2. Missing
 numerical output fails, regardless of success markers. Preserve the exported
 `CaloGpuGeneral::simulate_hits(float, int, Chain0_Args&)` interface and return
-actual host cell data normally. Remove embedded test success exits that terminate
-the process inside GPU routines; preserve fatal handling of runtime errors.
+actual host cell data normally for both backends.
 The harness independently rebuilds both backends and checks GPU execution for each selected call. Do not
 modify its reference, observer, or checker.
 

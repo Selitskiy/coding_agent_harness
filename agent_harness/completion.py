@@ -26,7 +26,8 @@ def malformed_tool_call(parsed: dict) -> bool:
 def completion_marker_found(result: dict, stdout_path: Path, marker: str | None) -> bool | None:
     if marker is None:
         return None
-    if result.get("agent_protocol_error") or result.get("timeout_scope") == "invocation" or agent_reported_error(result):
+    if (result.get("agent_protocol_error") or result.get("timeout_scope") == "invocation"
+            or result.get("status") == "watchdog_intervention" or agent_reported_error(result)):
         return False
     fmt = result.get("output_format", "text")
     if fmt == "text":

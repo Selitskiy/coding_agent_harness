@@ -94,6 +94,23 @@ def _alive(process: Process | None) -> bool:
     return process is not None and process.state[:1] not in {"Z", "X"}
 
 
+def has_live_child(pid: int) -> bool:
+    """Look through strict-mode bwrap supervisors for active agent subprocesses."""
+    try:
+        snapshot = _snapshot()
+        while _alive(snapshot.get(pid)):
+            children = [p.pid for p in snapshot.values() if p.ppid == pid and _alive(p)]
+            if not children:
+                return False
+            if (len(children) != 1 or sys.platform != "linux"
+                    or Path(f"/proc/{pid}/comm").read_text().strip() != "bwrap"):
+                return True
+            pid = children[0]
+    except (OSError, ValueError, IndexError):
+        pass
+    return True  # Unknown activity is insufficient evidence for a stall warning.
+
+
 def _matches(process: Process | None, identity: dict | None, uid: int) -> bool:
     return bool(_alive(process) and identity and process.uid == uid
                 and process.pid == identity.get("pid") and process.started == identity.get("started"))

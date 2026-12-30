@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 
 from agent_harness.cli import main
-from agent_harness.runner import execute
+from agent_harness.runner import _prepare_project, execute
+from agent_harness.validation import resolve_validation
 
 
 class ProjectSetupRunnerTests(unittest.TestCase):
@@ -50,6 +51,47 @@ class ProjectSetupRunnerTests(unittest.TestCase):
 
     def run_task(self, **kwargs):
         return execute(self.config, self.experiment, self.config_dir, **kwargs)
+
+    def test_fastcalo_restore_omits_only_the_obsolete_working_copy_prompt(self):
+        legacy = "FCS-GPU-Cuda/prompt"
+        self.make_archive(self.archive, {"./" + legacy: "confirm Test Complete",
+                                         "FCS-GPU-Cuda/src/prompt": "nested", "prompt": "unrelated"})
+        original = self.archive.read_bytes()
+        validation = resolve_validation({"validation": {"fastcalo_toolchain": "toolchain.json"}},
+                                        self.config_dir, self.sandbox)
+        args = self.config, self.experiment, self.config_dir
+        # An unrelated experiment restores all files, even from the same tarball.
+        _prepare_project(*args)
+        archived = self.sandbox / legacy
+        plan = _prepare_project(*args, validation=validation, dry_run=True)
+        self.assertIn(legacy, " ".join(plan["notes"]))
+        self.assertEqual(archived.read_text(), "confirm Test Complete")
+        for _ in range(2):
+            setup = _prepare_project(*args, validation=validation)
+            self.assertIn(legacy, " ".join(setup["notes"]))
+            self.assertFalse(archived.exists())
+            self.assertEqual((self.sandbox / "FCS-GPU-Cuda/src/prompt").read_text(), "nested")
+            self.assertEqual((self.sandbox / "prompt").read_text(), "unrelated")
+            self.assertEqual(self.archive.read_bytes(), original)
+            self.assertEqual(Path(setup["copied_tarball"]).read_bytes(), original)
+            archived.write_text("user edits")
+            _prepare_project(*args, validation=validation, skip_cleanup=True)
+            self.assertEqual(archived.read_text(), "user edits")
+
+    def test_fastcalo_restore_does_not_follow_prompt_or_project_symlinks(self):
+        validation = resolve_validation({"validation": {"command": ["fastcalo.sh"]}},
+                                        self.config_dir, self.sandbox)
+        for name, target in (("FCS-GPU-Cuda/prompt", "../other/prompt"), ("FCS-GPU-Cuda", "other")):
+            with self.subTest(name=name):
+                self.make_archive(self.archive, {"other/prompt": "preserve"})
+                with tarfile.open(self.archive, "a") as archive:
+                    link = tarfile.TarInfo(name)
+                    link.type = tarfile.SYMTYPE
+                    link.linkname = target
+                    archive.addfile(link)
+                _prepare_project(self.config, self.experiment, self.config_dir, validation=validation)
+                self.assertEqual((self.sandbox / "other/prompt").read_text(), "preserve")
+                self.assertEqual((self.sandbox / name).is_symlink(), name == "FCS-GPU-Cuda")
 
     def test_resets_project_before_agent_and_excludes_setup_from_change_metrics(self):
         project = self.sandbox / "FCS"

@@ -10,6 +10,9 @@ Preparation reads saved messages, prompts, source snapshots and validation
 captures. It does not launch agents, execute logged commands, rerun validation,
 or substitute the current experimental workspace for historical source.
 
+For a worked example, see the [FastCaloSim presentation draft](PRESENTATION.md).
+It follows three runs from saved transcripts to trajectory plots and validation results.
+
 Start with [representation choices](#choose-representations-and-dependencies),
 [artifact locations](#prepared-data-and-artifacts),
 [reading code boundaries](#read-code-boundary-data),

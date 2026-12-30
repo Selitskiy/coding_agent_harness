@@ -48,6 +48,7 @@ from .validation import (ValidationSpec, describe_validation, resolve_validation
 from .workspace_metrics import WorkspaceSnapshot, unavailable_workspace_changes
 from .source_capture import StateCapture
 from .source_progress import SourceProgress, warning_policy
+from .watchdog import Watchdog, WatchdogIntervention, watchdog_policy
 from .numerical_summary import attach_result_summaries, attach_validation_summary
 
 
@@ -236,6 +237,8 @@ def prepare(config: dict, exp: dict, base: Path, run_dir: Path, *, dry_run: bool
         metadata["invocation_timeout_seconds"] = exp["_invocation_timeout"]
     if exp.get("_source_progress_policy") is not None:
         metadata["source_progress_warning_policy"] = exp["_source_progress_policy"]
+    if exp.get("_watchdog_policy") is not None:
+        metadata["watchdog_policy"] = exp["_watchdog_policy"]
     if comparison := exp.get("_prompt_comparison"):
         metadata["prompt_comparison"] = comparison
         if metadata["prompt_sha256"] != comparison["initial_prompt_sha256"]:
@@ -537,7 +540,17 @@ def _prepare_project(config: dict, exp: dict, base: Path, *, dry_run: bool = Fal
     if validation is not None:
         protected.extend(validation_protected_paths(validation))
     operation = inspect_project_tarball if dry_run else prepare_project
-    return operation(archive, sandbox, protected_paths=protected, deadline=exp.get("_run_deadline"))
+    setup = operation(archive, sandbox, protected_paths=protected, deadline=exp.get("_run_deadline"))
+    if (validation and validation.fidelity_calls) or exp.get("_holdout_manager") is not None:
+        # The FastCalo seed ships obsolete single-call instructions. Only touch
+        # the fresh working copy, before workspace metrics and source capture.
+        legacy = sandbox / "FCS-GPU-Cuda" / "prompt"
+        if dry_run:
+            setup["notes"].append("Remove FCS-GPU-Cuda/prompt after extraction if present.")
+        elif not legacy.parent.is_symlink() and (legacy.is_symlink() or legacy.is_file()):
+            legacy.unlink()
+            setup["notes"].append("Removed obsolete FCS-GPU-Cuda/prompt from the extracted project.")
+    return setup
 
 
 def _project_setup_failure(metadata: dict, exp: dict, run_dir: Path, started: float,
@@ -571,12 +584,12 @@ def _workspace_options(config: dict, exp: dict, base: Path) -> tuple[Path, dict[
     return root, resolve_metric_subdirectories(exp, root), resolve_metric_loc_exclusions(exp)
 
 
-RECOVERY_STATUSES = frozenset({"timeout", "nonzero_exit", "protocol_error"})
+RECOVERY_STATUSES = frozenset({"timeout", "nonzero_exit", "protocol_error", "watchdog_intervention"})
 
 
 def _resumable_failure(result):
-    return ((result.get("timeout_scope") == "invocation" or result["status"] == "protocol_error")
-            and result["status"] in {"timeout", "protocol_error"}
+    return ((result["status"] in {"protocol_error", "watchdog_intervention"}
+             or (result["status"] == "timeout" and result.get("timeout_scope") == "invocation"))
             and (result.get("process_cleanup") or {}).get("status") == "completed")
 
 
@@ -595,7 +608,8 @@ def recovery_validation_passed(result: dict) -> bool:
 
 
 def conditional_success_reason(result: dict) -> str:
-    failure = {"timeout": "agent timeout", "protocol_error": "agent protocol error"}.get(
+    failure = {"timeout": "agent timeout", "protocol_error": "agent protocol error",
+               "watchdog_intervention": "watchdog intervention"}.get(
         result["status"], "nonzero agent exit")
     return f"Independent validation passed after {failure}"
 
@@ -635,6 +649,13 @@ def _continuation_feedback(prompt: Path, validation: dict, destination: Path,
                         "Check the workspace before retrying through the actual tool interface.")
     if previous.get("timeout_scope") == "invocation":
         sections.append("The previous invocation reached its time limit. Check for interrupted edits or builds.")
+    if previous.get("status") == "watchdog_intervention":
+        event = previous["watchdog_events"][-1]
+        sections.append(f"The harness stopped the previous invocation after a source integrity violation "
+                        f"persisted for {event['persistent_seconds']:.0f} seconds. Preserve existing work "
+                        "and check for interrupted edits or builds.")
+        if not source_errors:
+            sections.append("The source tree passed reinspection after shutdown.")
     if cycle := previous.get("debug_cycle"):
         sections.append("Repeated errors in previous command output: " + ", ".join(cycle["recurring_errors"])
                         + ". Review the failing operation before repeating the same tests.")
@@ -645,7 +666,10 @@ def _continuation_feedback(prompt: Path, validation: dict, destination: Path,
         sections.append("Source integrity failed. Keep generated files inside build_cuda or build_omp. "
                         "Remove source symlinks without modifying their targets.")
         sections.extend(source_errors)
-    if validation:
+    if source_errors and validation.get("status") == "not_run":
+        sections.append("The public build and simulation were skipped. Fix the listed paths first, "
+                        "then verify the source tree is clean before testing again.")
+    elif validation:
         sections.append(f"Validation status: {validation['status']}; exit code: {validation.get('exit_code')}")
         sections.extend(public_cell_feedback(validation))
     if validation.get("error"):
@@ -748,6 +772,7 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
         raise ValueError("invocation_timeout_seconds must be a positive integer")
     exp["_invocation_timeout"] = limit
     exp["_source_progress_policy"] = warning_policy(exp)
+    exp["_watchdog_policy"] = watchdog_policy(exp)
     reserve = exp.get("final_validation_reserve_seconds", continuation_agent.get("final_validation_reserve_seconds",
                       (config.get("defaults") or {}).get("final_validation_reserve_seconds", 0)))
     if type(reserve) is not int or not 0 <= reserve < timeout:
@@ -931,6 +956,7 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                     attempts.append(dict(result, successful_marker_found=found))
                 break
             attempt_exp = dict(exp)
+            attempt_exp["_watchdog_can_continue"] = index < loops
             attempt_dir = run_dir / f"continue-{index}" if index else run_dir
             attempt_started = time.monotonic()
             try:
@@ -956,6 +982,9 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                             continuation, previous_validation, attempt_dir / "continuation_prompt.txt",
                             validation, source_errors, attempts[-1]))
                 result = _execute_with_retries(config, attempt_exp, base, run_dir=attempt_dir)
+                if result["status"] == "watchdog_intervention":
+                    exp["_watchdog_cooldown_until"] = (time.monotonic()
+                                                       + exp["_watchdog_policy"]["intervention_cooldown_seconds"])
             except TaskInterrupted as exc:
                 # _execute_once has already stopped the child and saved its metrics.
                 interrupted = True
@@ -987,15 +1016,27 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                 found = None
                 interrupted = True
             result["successful_marker_found"] = found
+            recovery = (result["status"] in RECOVERY_STATUSES
+                        and (result.get("process_cleanup") or {}).get("status") == "completed")
+            ready = not interrupted and (result["status"] == "completed" or recovery)
+            # Never act on a live observation alone. Reinspect the stopped workspace
+            # before freezing a candidate or sending the agent any repair instructions.
+            if ((managed or result["status"] == "watchdog_intervention") and ready
+                    and not deadline.expired and not _input_check_failed(result)):
+                try:
+                    result["source_integrity"] = check_source_integrity(project_root(workspace_root))
+                except KeyboardInterrupt:
+                    interrupted = True
             if validation is not None:
                 result["validation"] = {**validation_plan, "status": "not_run", "exit_code": None}
-                recovery = (result["status"] in RECOVERY_STATUSES
-                            and (result.get("process_cleanup") or {}).get("status") == "completed")
                 if deadline.expired or result.get("timeout_scope") == "run":
                     result["validation"]["reason"] = RUN_TIMEOUT_REASON
                 elif _input_check_failed(result):
                     result["validation"]["reason"] = "Protected input verification failed"
-                elif not interrupted and (result["status"] == "completed" or recovery):
+                elif result.get("source_integrity", {}).get("status") == "failed":
+                    result["validation"].update(reason="Source integrity check failed before public validation",
+                                                failure_category="input_mismatch")
+                elif ready and not interrupted:
                     validation_started = time.monotonic()
                     trigger = f"after_agent_{result['status']}" if recovery else None
                     try:
@@ -1028,8 +1069,9 @@ def _execute(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
                             result["validation"]["trigger"] = trigger
                     if result["validation"]["status"] == "interrupted":
                         interrupted = True
-            # Inspect only the submission. Never send private inputs or results to the agent.
-            if (public_calls or private_calls) and not interrupted and not deadline.expired and (
+            # Shell validators work in the live workspace. Check their final tree,
+            # and keep the same public diagnostics for private-only experiments.
+            if not managed and (public_calls or private_calls) and not interrupted and not deadline.expired and (
                     result["status"] == "completed" or result.get("validation", {}).get("trigger")):
                 try:
                     if private_calls:
@@ -1250,7 +1292,7 @@ def _execute_once(config: dict, exp: dict, base: Path, *, dry_run: bool = False,
             metadata = {}
         interrupted = isinstance(exc, KeyboardInterrupt)
         # Preserve a known process failure even if finalization is interrupted.
-        prior_failure = metadata.get("status") in ("nonzero_exit", "timeout", "launch_error")
+        prior_failure = metadata.get("status") in ("nonzero_exit", "timeout", "launch_error", "watchdog_intervention")
         metadata.update(run_name=exp["name"], run_dir=str(run_dir),
                         status=metadata["status"] if prior_failure else "interrupted" if interrupted else "launch_error",
                         finished_utc=utcnow(), duration_seconds=round(time.monotonic() - started, 3))
@@ -1402,8 +1444,16 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
     monitor = None
     try:
         with out_path.open("wb") as out, err_path.open("wb") as err:
-            if plan.format == "jsonl" and metadata.get("source_progress_warning_policy"):
-                monitor = SourceProgress(metadata, out_path)
+            watchdog = None
+            if metadata.get("watchdog_policy"):
+                def can_resume(session):
+                    return (exp["_watchdog_can_continue"] and not deadline.expired
+                            and (metadata["adapter_kind"] == "generic" or _valid_session_id(session)))
+
+                watchdog = Watchdog(metadata, out_path, can_resume=can_resume,
+                                    cooldown_until=exp.get("_watchdog_cooldown_until", 0))
+            if watchdog or (plan.format == "jsonl" and metadata.get("source_progress_warning_policy")):
+                monitor = SourceProgress(metadata, out_path, watchdog=watchdog)
             input_fp = prompt.open("rb") if plan.stdin_prompt else open(os.devnull, "rb")
             with input_fp:
                 deadline.check()
@@ -1412,6 +1462,8 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                 invocation_limited = False
                 try:
                     track_process(proc)
+                    if watchdog:
+                        watchdog.proc = proc
                     if isolation is not None:
                         isolation.track(proc)
                     timeout = deadline.check()
@@ -1429,6 +1481,8 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                         returncode = monitor.wait(proc, timeout)
                     else:
                         returncode = proc.wait(timeout=timeout)
+                except WatchdogIntervention:
+                    status = "watchdog_intervention"
                 except OpenCodeBackgroundWaitTimeout as exc:
                     status = "timeout"
                     metadata["timeout_reason"] = (
@@ -1450,7 +1504,8 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
                     status = "launch_error"
                     raise
                 finally:
-                    if isolation is not None or exp.get("_capture_invocation") is not None or status in {"timeout", "interrupted", "launch_error"} or returncode not in (None, 0):
+                    if (isolation is not None or exp.get("_capture_invocation") is not None
+                            or status != "completed" or returncode not in (None, 0)):
                         if not _cleanup_agent(proc, metadata, env) and isolation is not None:
                             isolation.output_errors.append("Process shutdown was not confirmed; managed files retained")
                             if status == "completed":
@@ -1468,7 +1523,7 @@ def _execute_once_impl(config: dict, exp: dict, base: Path, *, dry_run: bool = F
     finally:
         metadata.update(status=status, exit_code=returncode, finished_utc=utcnow(),
                         duration_seconds=round(time.monotonic() - start, 3))
-        if monitor and metadata["duration_seconds"] >= monitor.policy["after_seconds"]:
+        if monitor and monitor.policy and metadata["duration_seconds"] >= monitor.policy["after_seconds"]:
             monitor.poll(final=True)
         if exception:
             metadata["launch_error"] = exception

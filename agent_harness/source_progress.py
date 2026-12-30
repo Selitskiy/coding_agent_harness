@@ -1,4 +1,4 @@
-"""Advisory source progress checks while an agent is still running."""
+"""Shared live polling for source progress warnings and the optional watchdog."""
 from __future__ import annotations
 
 import json
@@ -70,14 +70,18 @@ def warning_text(warning):
 
 
 class SourceProgress:
-    """Track a single invocation without sending the agent feedback or altering its deadline."""
+    """Read appended JSONL and sample source metadata once per polling interval."""
 
-    def __init__(self, metadata, stdout):
+    def __init__(self, metadata, stdout, *, watchdog=None):
         self.metadata = metadata
         self.stdout = stdout
-        self.policy = metadata["source_progress_warning_policy"]
-        self.root = Path(metadata["workspace_root"]) / self.policy["directory"]
-        self.interval = min(30, self.policy["after_seconds"])
+        self.watchdog = watchdog
+        self.policy = metadata.get("source_progress_warning_policy")
+        self.root = (Path(metadata["workspace_root"]) / self.policy["directory"]
+                     if self.policy else watchdog.project)
+        self.interval = watchdog.policy["poll_interval_seconds"] if watchdog else 30
+        if self.policy:
+            self.interval = min(self.interval, 30, self.policy["after_seconds"])
         self.seen = set()
         self.offset = self.previous_calls = 0
         self.skipping = False
@@ -107,11 +111,15 @@ class SourceProgress:
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(event, dict):
-                    self.seen.update(k for k in _tool_ids(event) if isinstance(k, str) and k)
+                    if self.policy:
+                        self.seen.update(k for k in _tool_ids(event) if isinstance(k, str) and k)
+                    if self.watchdog:
+                        self.watchdog.observe(event)
 
     def poll(self, *, final=False):
         now = time.monotonic()
-        if "source_progress_warning" in self.metadata or (not final and now < self.next_check):
+        warning_pending = self.policy and "source_progress_warning" not in self.metadata
+        if (not self.watchdog and not warning_pending) or (not final and now < self.next_check):
             return
         self.next_check = now + self.interval
         try:
@@ -119,10 +127,14 @@ class SourceProgress:
             files = _source_files(self.root)
         except (OSError, ValueError, RuntimeError):
             # A missing directory or a concurrent rename is not evidence of inactivity.
-            self.files = None
-            return
-        if self.files != files:
+            files = None
+        changed = files is None or self.files != files
+        if self.watchdog and not final:
+            self.watchdog.poll(now, changed=changed)
+        if changed:
             self.files, self.since, self.previous_calls = files, now, len(self.seen)
+            return
+        if not warning_pending:
             return
         calls = len(self.seen) - self.previous_calls
         if now - self.since < self.policy["after_seconds"] or calls < self.policy["tool_calls"]:
@@ -143,7 +155,7 @@ class SourceProgress:
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= self.interval or "source_progress_warning" in self.metadata:
+            if remaining <= self.interval or (not self.watchdog and "source_progress_warning" in self.metadata):
                 return proc.wait(timeout=max(0, remaining))
             try:
                 return proc.wait(timeout=self.interval)

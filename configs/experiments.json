@@ -107,6 +107,18 @@
       "name": "fastcalo-claude",
       "repeat": 1,
       "final_validation_reserve_seconds": 1800,
+      "watchdog": {
+        "enabled": true,
+        "poll_interval_seconds": 30,
+        "source_integrity": {"persistence_seconds": 600},
+        "debug_loop": {
+          "unchanged_source_seconds": 1800,
+          "repeated_command_threshold": 5,
+          "repeated_error_threshold": 5
+        },
+        "inactivity": {"timeout_seconds": 1800},
+        "intervention_cooldown_seconds": 900
+      },
       "source_progress_warning": {
         "directory": "FCS-GPU-Cuda/FastCaloSimAnalyzer",
         "after_seconds": 1800,
